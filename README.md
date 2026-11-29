@@ -55,7 +55,7 @@ After an upgrade, previous wall entries without window identity remain in place.
 1. Launch WindowThumbWall.
 2. Double-click an open window to add just that window to the wall without creating a rule. Right-click an open window to create a specific-window or app-wide auto-add rule. Right-click saved rules below the picker to remove them or choose a replacement window.
 3. Click a thumbnail to bring the original window to the foreground.
-4. Right-click a thumbnail to remove it.
+4. Right-click a tile to select or reset its crop, add a second crop tile for the same window, or remove the tile. Crops are saved with the grid and are not enlarged beyond native pixels. Selecting a crop exits fullscreen and opens the sidebar so instructions remain visible; press Esc to cancel.
 5. When a monitored app flashes on the taskbar or a Windows notification resolves to it uniquely, its thumbnail border flashes red in the wall.
 6. When notification matching leaves several monitored candidates, those candidate borders flash orange, except candidates from an app that is already flashing red from a taskbar signal.
 7. The cell whose source window is currently active shows a steady white border.
@@ -75,6 +75,7 @@ WindowThumbWall is officially distributed in three formats.
 - No cloud sync.
 - No external data transmission.
 - Local state only, stored on your machine so the app can restore your layout.
+- Saving a version 2 state upgrades it to version 3 and retains the original as `state.json.pre-v3.bak` (or a hash-suffixed backup if that name is already in use). Older releases cannot read version 3 state; restoring a backup also restores the earlier layout without later crops.
 
 Details: [Privacy Policy](https://tsuchim.github.io/WindowThumbWall/PRIVACY.html)
 

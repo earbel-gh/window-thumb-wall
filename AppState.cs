@@ -2,13 +2,14 @@ using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Security.Cryptography;
 
 namespace WindowThumbWall;
 
 internal sealed class AppState
 {
     internal const string StatePathOverrideEnvironmentVariable = "WINDOWTHUMBWALL_STATE_PATH";
-    internal const int CurrentSchemaVersion = 2;
+    internal const int CurrentSchemaVersion = 3;
     private static readonly TimeSpan StateWriteLockTimeout = TimeSpan.FromSeconds(5);
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -19,7 +20,9 @@ internal sealed class AppState
     [JsonIgnore]
     internal bool CanSaveSource { get; set; } = true;
     [JsonIgnore]
-    internal bool NeedsMigrationBackup { get; set; }
+    internal bool NeedsMigrationBackup => MigrationBackupVersion != null;
+    [JsonIgnore]
+    private int? MigrationBackupVersion { get; set; }
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public List<SlotState> Slots { get; set; } = [];
@@ -70,30 +73,33 @@ internal sealed class AppState
 
             JsonElement root = document.RootElement;
             bool hasVersion = root.TryGetProperty(nameof(SchemaVersion), out JsonElement versionElement);
+            int version = 0;
+            if (hasVersion && (versionElement.ValueKind != JsonValueKind.Number ||
+                !versionElement.TryGetInt32(out version) || (version != 2 && version != CurrentSchemaVersion)))
+                throw new JsonException("WindowThumbWall state has an unsupported schema version.");
+
             AppState state = JsonSerializer.Deserialize<AppState>(json, JsonOptions)
                 ?? throw new JsonException("WindowThumbWall state is empty.");
             if (state.Slots == null || state.AutoAddApps == null || state.Slots.Any(slot => slot == null))
                 throw new JsonException("WindowThumbWall state has an invalid layout.");
 
-            bool migrated = !hasVersion;
-            if (migrated)
+            bool migrated = !hasVersion || version == 2;
+            if (!hasVersion)
             {
                 MigrateLegacyState(state);
             }
             else
             {
-                if (versionElement.ValueKind != JsonValueKind.Number ||
-                    !versionElement.TryGetInt32(out int version) || version != CurrentSchemaVersion)
-                    throw new JsonException("WindowThumbWall state has an unsupported schema version.");
                 if (state.SpecificWindowRules == null)
                     throw new JsonException("WindowThumbWall state has an invalid rule list.");
                 ValidateVersion2State(state);
+                state.SchemaVersion = CurrentSchemaVersion;
             }
 
             state.SourcePath = path;
             state.SourceRevision = bytes;
             state.CanSaveSource = true;
-            state.NeedsMigrationBackup = migrated;
+            state.MigrationBackupVersion = !hasVersion ? 2 : version == 2 ? 3 : null;
             return new AppStateLoadResult(state, AppStateLoadStatus.Loaded, CanSave: true, Migrated: migrated);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
@@ -140,7 +146,8 @@ internal sealed class AppState
 
             byte[] data = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
 
-            if (NeedsMigrationBackup && observed != null && !EnsureMigrationBackup(path, observed))
+            if (MigrationBackupVersion is int backupVersion &&
+                (observed == null || !EnsureMigrationBackup(path, observed, backupVersion)))
                 return AppStateSaveStatus.Failed;
 
             tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -149,7 +156,7 @@ internal sealed class AppState
             tempPath = null;
             SourceRevision = data;
             SourcePath = path;
-            NeedsMigrationBackup = false;
+            MigrationBackupVersion = null;
             CanSaveSource = true;
             return AppStateSaveStatus.Saved;
         }
@@ -222,7 +229,7 @@ internal sealed class AppState
             }
             SourcePath = latest.State.SourcePath;
             SourceRevision = latest.State.SourceRevision;
-            NeedsMigrationBackup = latest.State.NeedsMigrationBackup;
+            MigrationBackupVersion = latest.State.MigrationBackupVersion;
         }
 
         SchemaVersion = CurrentSchemaVersion;
@@ -328,12 +335,23 @@ internal sealed class AppState
         }
     }
 
-    private static bool EnsureMigrationBackup(string path, byte[] original)
+    private static bool EnsureMigrationBackup(string path, byte[] original, int backupVersion)
     {
-        string backupPath = path + ".pre-v2.bak";
+        string backupPath = path + $".pre-v{backupVersion}.bak";
         if (File.Exists(backupPath))
         {
-            try { return ByteArraysEqual(File.ReadAllBytes(backupPath), original); }
+            try
+            {
+                if (ByteArraysEqual(File.ReadAllBytes(backupPath), original))
+                    return true;
+                if (backupVersion != 3)
+                    return false;
+
+                string hash = Convert.ToHexString(SHA256.HashData(original));
+                backupPath = path + $".pre-v{backupVersion}.{hash}.bak";
+                if (File.Exists(backupPath))
+                    return ByteArraysEqual(File.ReadAllBytes(backupPath), original);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Trace.TraceWarning("Could not inspect WindowThumbWall migration backup: {0}", ex.GetType().Name);
@@ -440,6 +458,8 @@ internal enum AppStateSaveStatus
 
 internal sealed class SlotState
 {
+    public NormalizedRect? SourceCrop { get; set; }
+    public Guid? CropSourceGroup { get; set; }
     public Guid SlotId { get; set; }
     public Guid? RuleId { get; set; }
     public string ProcessName { get; set; } = string.Empty;

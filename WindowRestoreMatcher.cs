@@ -18,6 +18,28 @@ internal static class WindowRestoreMatcher
         ISet<int>? needsChoice = null,
         IReadOnlySet<IntPtr>? unavailableHandles = null)
     {
+        if (!savedSlots.Any(slot => slot.CropSourceGroup != null))
+            return MatchDistinct(savedSlots, windows, needsChoice, unavailableHandles);
+
+        var groups = savedSlots.Select((slot, index) => (slot, index))
+            .GroupBy(entry => (entry.slot.CropSourceGroup, Index: entry.slot.CropSourceGroup == null ? entry.index : -1))
+            .Select(group => group.ToArray()).ToArray();
+        var representatives = groups.Select(group => group
+            .OrderByDescending(entry => windows.Any(window => IsValidatedHandleMatch(entry.slot, window)))
+            .ThenByDescending(entry => entry.slot.RuleId != null).First().slot).ToArray();
+        var choices = new HashSet<int>();
+        var matches = MatchDistinct(representatives, windows, choices, unavailableHandles);
+        foreach (int groupIndex in choices)
+            foreach (var entry in groups[groupIndex])
+                needsChoice?.Add(entry.index);
+        return matches.SelectMany(pair => groups[pair.Key].Select(entry => (entry.index, pair.Value)))
+            .ToDictionary(entry => entry.index, entry => entry.Value);
+    }
+
+    private static IReadOnlyDictionary<int, WindowInfo> MatchDistinct(
+        IReadOnlyList<SlotState> savedSlots, IReadOnlyList<WindowInfo> windows,
+        ISet<int>? needsChoice, IReadOnlySet<IntPtr>? unavailableHandles)
+    {
         var liveMatches = new Dictionary<int, WindowInfo>();
         var liveMatchHandles = new HashSet<IntPtr>();
         var unmatchedSlots = new List<int>();

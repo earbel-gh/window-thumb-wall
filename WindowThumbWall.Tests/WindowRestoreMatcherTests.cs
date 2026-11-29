@@ -3,6 +3,50 @@ namespace WindowThumbWall.Tests;
 public sealed class WindowRestoreMatcherTests
 {
     [Fact]
+    public void Match_ReturnsBothTilesForAnExplicitSharedSource()
+    {
+        Guid group = Guid.NewGuid();
+        SlotState[] tiles =
+        [
+            new() { CropSourceGroup = group, ProcessName = "chrome", Title = "Dashboard",
+                Identity = Identity(11, 42, 123) },
+            new() { CropSourceGroup = group, ProcessName = "chrome", Title = "Dashboard",
+                Identity = Identity(11, 42, 123) }
+        ];
+        WindowInfo reopened = Window(22, "Dashboard", Identity(22, 84, 456));
+        var choices = new HashSet<int>();
+
+        Assert.Empty(WindowRestoreMatcher.Match(tiles, [], choices));
+        var matches = WindowRestoreMatcher.Match(tiles, [reopened], choices);
+        Assert.Equal(2, matches.Count);
+        Assert.All(matches.Values, match => Assert.Same(reopened, match));
+        Assert.Empty(choices);
+    }
+
+    [Fact]
+    public void Match_SharedCropGroupDoesNotClaimReservedOrAmbiguousWindow()
+    {
+        Guid group = Guid.NewGuid();
+        SlotState[] tiles =
+        [
+            new() { CropSourceGroup = group, ProcessName = "chrome", Title = "Dashboard",
+                Identity = Identity(11, 42, 123) },
+            new() { CropSourceGroup = group, ProcessName = "chrome", Title = "Dashboard",
+                Identity = Identity(11, 42, 123) }
+        ];
+        WindowInfo reopened = Window(22, "Dashboard", Identity(22, 84, 456));
+        var choices = new HashSet<int>();
+
+        Assert.Empty(WindowRestoreMatcher.Match(tiles, [reopened], choices, new HashSet<IntPtr> { reopened.Handle }));
+        Assert.Equal([0, 1], choices.Order());
+
+        choices.Clear();
+        WindowInfo competing = Window(33, "Dashboard", Identity(33, 99, 789));
+        Assert.Empty(WindowRestoreMatcher.Match(tiles, [reopened, competing], choices));
+        Assert.Equal([0, 1], choices.Order());
+    }
+
+    [Fact]
     public void LegacyAppMatch_AllowsNewProcessAfterBindingButRejectsSameProcessSibling()
     {
         var intent = new SlotState
