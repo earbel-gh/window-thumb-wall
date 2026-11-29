@@ -389,6 +389,27 @@ public sealed class AppStateTests : IDisposable
     }
 
     [Fact]
+    public void LoadWithStatus_RejectsOversizedCropGroupWithoutOverwritingState()
+    {
+        Guid group = Guid.NewGuid();
+        var originalState = new AppState
+        {
+            Slots = Enumerable.Range(0, SlotState.MaxTilesPerCropSource + 1)
+                .Select(_ => new SlotState { SlotId = Guid.NewGuid(), CropSourceGroup = group }).ToList()
+        };
+        string original = JsonSerializer.Serialize(originalState);
+        WriteState(original);
+
+        AppStateLoadResult result = AppState.LoadWithStatus();
+
+        Assert.Equal(AppStateLoadStatus.Failed, result.Status);
+        Assert.False(result.CanSave);
+        Assert.Equal(AppStateSaveStatus.Failed, result.State.SaveWithStatus());
+        Assert.False(originalState.TrySaveRecoveryCopy(Path.Combine(_tempDirectory, "recovery.json")));
+        Assert.Equal(original, File.ReadAllText(_statePath));
+    }
+
+    [Fact]
     public void LoadWithStatus_MigratesVersionTwoAndBacksUpOriginalBytes()
     {
         Guid slotId = Guid.NewGuid();

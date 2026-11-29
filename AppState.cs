@@ -92,9 +92,9 @@ internal sealed class AppState
             {
                 if (state.SpecificWindowRules == null)
                     throw new JsonException("WindowThumbWall state has an invalid rule list.");
-                ValidateVersion2State(state);
                 state.SchemaVersion = CurrentSchemaVersion;
             }
+            ValidateState(state);
 
             state.SourcePath = path;
             state.SourceRevision = bytes;
@@ -142,7 +142,7 @@ internal sealed class AppState
 
             if (SchemaVersion != CurrentSchemaVersion || SpecificWindowRules == null || Slots == null || AutoAddApps == null)
                 return AppStateSaveStatus.Failed;
-            ValidateVersion2State(this);
+            ValidateState(this);
 
             byte[] data = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
 
@@ -185,7 +185,7 @@ internal sealed class AppState
         {
             if (SchemaVersion != CurrentSchemaVersion || SpecificWindowRules == null || Slots == null || AutoAddApps == null)
                 return false;
-            ValidateVersion2State(this);
+            ValidateState(this);
             string fullPath = Path.GetFullPath(path);
             string? directory = Path.GetDirectoryName(fullPath);
             if (string.IsNullOrEmpty(directory))
@@ -305,16 +305,24 @@ internal sealed class AppState
         }
     }
 
-    private static void ValidateVersion2State(AppState state)
+    private static void ValidateState(AppState state)
     {
         if (state.Slots.Any(slot => slot == null) || state.SpecificWindowRules.Any(rule => rule == null))
             throw new JsonException("WindowThumbWall state has an invalid layout.");
 
         var slotIds = new HashSet<Guid>();
+        var cropGroupCounts = new Dictionary<Guid, int>();
         foreach (SlotState slot in state.Slots)
         {
             if (slot.SlotId == Guid.Empty || !slotIds.Add(slot.SlotId))
                 throw new JsonException("WindowThumbWall state has a missing or duplicate slot ID.");
+            if (slot.CropSourceGroup is Guid group)
+            {
+                int count = cropGroupCounts.GetValueOrDefault(group) + 1;
+                if (group == Guid.Empty || count > SlotState.MaxTilesPerCropSource)
+                    throw new JsonException("WindowThumbWall state has an invalid crop source group.");
+                cropGroupCounts[group] = count;
+            }
         }
 
         var rulesById = new Dictionary<Guid, WindowRuleState>();
@@ -458,6 +466,8 @@ internal enum AppStateSaveStatus
 
 internal sealed class SlotState
 {
+    internal const int MaxTilesPerCropSource = 2;
+
     public NormalizedRect? SourceCrop { get; set; }
     public Guid? CropSourceGroup { get; set; }
     public Guid SlotId { get; set; }

@@ -832,20 +832,7 @@ public partial class MainWindow : Window
         if (replacement.RuleId != null)
             _slotRules.SetRule(replacement);
 
-        if (replacement.CropSourceGroup is Guid replacementGroup)
-        {
-            foreach (ThumbnailSlot sibling in _slots.Where(slot => slot != _slots[slotIndex] &&
-                         slot.IsUnresolved && slot.Intent?.CropSourceGroup == replacementGroup))
-            {
-                SlotState siblingIntent = sibling.Intent!;
-                siblingIntent.ProcessName = info.ProcessName;
-                siblingIntent.Title = info.Title;
-                siblingIntent.Identity = info.Identity;
-                siblingIntent.LastBindingIdentity = info.Identity;
-                if (siblingIntent.RuleId != null)
-                    _slotRules.SetRule(siblingIntent);
-            }
-        }
+        UpdateWaitingCropSiblings(replacement, info);
 
         EndWindowChoice();
         if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling)
@@ -857,6 +844,24 @@ public partial class MainWindow : Window
         RefreshSpecificWindowsList();
         SaveRuleChange();
         return true;
+    }
+
+    private void UpdateWaitingCropSiblings(SlotState replacement, WindowInfo info)
+    {
+        if (replacement.CropSourceGroup is not Guid group)
+            return;
+
+        foreach (ThumbnailSlot sibling in _slots.Where(slot =>
+                     slot.IsUnresolved && slot.Intent?.CropSourceGroup == group))
+        {
+            SlotState intent = sibling.Intent!;
+            intent.ProcessName = info.ProcessName;
+            intent.Title = info.Title;
+            intent.Identity = info.Identity;
+            intent.LastBindingIdentity = info.Identity;
+            if (intent.RuleId != null)
+                _slotRules.SetRule(intent);
+        }
     }
 
     private WindowInfo? CaptureCurrentWindow(WindowInfo info)
@@ -1047,7 +1052,7 @@ public partial class MainWindow : Window
         if (sourceIndex < 0 || _slots[sourceIndex].Intent is not SlotState source ||
             _slots[sourceIndex].Binding is not ThumbnailBinding binding ||
             source.CropSourceGroup is Guid existing &&
-                _slots.Count(slot => slot.Intent?.CropSourceGroup == existing) >= 2)
+                _slots.Count(slot => slot.Intent?.CropSourceGroup == existing) >= SlotState.MaxTilesPerCropSource)
             return;
 
         var info = CaptureCurrentWindow(new WindowInfo
@@ -1900,7 +1905,7 @@ public partial class MainWindow : Window
             {
                 Header = LocalizedText.Get("menu.secondCrop"),
                 IsEnabled = source.CropSourceGroup == null ||
-                    _slots.Count(slot => slot.Intent?.CropSourceGroup == source.CropSourceGroup) < 2
+                    _slots.Count(slot => slot.Intent?.CropSourceGroup == source.CropSourceGroup) < SlotState.MaxTilesPerCropSource
             };
             addCrop.Click += (_, _) => AddSecondCropTile(slotId);
             menu.Items.Add(addCrop);

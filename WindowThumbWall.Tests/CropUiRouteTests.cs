@@ -330,6 +330,66 @@ public sealed class CropUiRouteTests
     }
 
     [Fact]
+    public void ReboundCropSiblingWaitsForCacheAndRestoresOnlyToReplacementAfterRestart()
+    {
+        WithWindow(window =>
+        {
+            var (rebound, _) = AddSyntheticSlot(window);
+            SlotState replacement = rebound.Intent!;
+            var old = Source(2, 20, "old-editor");
+            var current = Source(1, 10, "new-editor");
+            replacement.ProcessName = current.ProcessName;
+            replacement.Title = current.Title;
+            replacement.Identity = current.Identity;
+            replacement.LastBindingIdentity = current.Identity;
+
+            int siblingIndex = (int)Invoke(window, "AddSlot", Guid.NewGuid())!;
+            ThumbnailSlot sibling = Field<List<ThumbnailSlot>>(window, "_slots")[siblingIndex];
+            SlotState waiting = NewState(sibling.SlotId);
+            waiting.CropSourceGroup = replacement.CropSourceGroup;
+            waiting.ProcessName = old.ProcessName;
+            waiting.Title = old.Title;
+            waiting.Identity = old.Identity;
+            waiting.SourceCrop = new NormalizedRect { X = 0.6, Width = 0.4, Height = 1 };
+            NormalizedRect? crop = waiting.SourceCrop;
+            sibling.SetUnresolved(waiting);
+
+            // Model a successful explicit rebind before the window cache catches up.
+            Invoke(window, "UpdateWaitingCropSiblings", replacement, current);
+            Invoke(window, "RetrySpecificWindowRules");
+            Assert.True(sibling.IsUnresolved);
+            Invoke(window, "SaveState");
+
+            List<SlotState> restored = AppState.Load().Slots;
+            Assert.Equal(2, restored.Count);
+            SlotState saved = Assert.Single(restored, tile => tile.SlotId == sibling.SlotId);
+            Assert.Equal(crop, saved.SourceCrop);
+            Assert.Equal(replacement.CropSourceGroup, saved.CropSourceGroup);
+            Assert.Equal(current.ProcessName, saved.ProcessName);
+            Assert.Equal(current.Identity!.ExecutablePath, saved.LastBindingIdentity?.ExecutablePath);
+            Assert.Empty(WindowRestoreMatcher.Match(restored, [old]));
+            var matches = WindowRestoreMatcher.Match(restored, [old, current]);
+            Assert.Equal(2, matches.Count);
+            Assert.All(matches.Values, match => Assert.Same(current, match));
+        });
+
+        static WindowInfo Source(int handle, int pid, string process) => new()
+        {
+            Handle = new IntPtr(handle),
+            ProcessName = process,
+            Title = "Crop dashboard",
+            Identity = new WindowIdentity
+            {
+                Handle = handle,
+                ProcessId = (uint)pid,
+                ProcessStartTimeUtcTicks = pid * 100,
+                ExecutablePath = $@"C:\fixture\{process}.exe",
+                WindowClassName = "CropFixture"
+            }
+        };
+    }
+
+    [Fact]
     public void ResetMenuFromRemovedSlotDoesNotMutateReplacement()
     {
         WithWindow(window =>
