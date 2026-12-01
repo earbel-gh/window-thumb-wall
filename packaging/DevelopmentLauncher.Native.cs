@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -11,6 +12,10 @@ namespace WindowThumbWall.DevelopmentLauncher
     {
         public string DeviceName { get; set; } = string.Empty;
         public long MonitorHandle { get; set; }
+        public int MonitorLeft { get; set; }
+        public int MonitorTop { get; set; }
+        public int MonitorRight { get; set; }
+        public int MonitorBottom { get; set; }
         public int WorkLeft { get; set; }
         public int WorkTop { get; set; }
         public int WorkRight { get; set; }
@@ -25,6 +30,7 @@ namespace WindowThumbWall.DevelopmentLauncher
     {
         private const uint StartfUseShowWindow = 0x00000001;
         private const short SwShowNoActivate = 4;
+        private const short SwShowNormal = 1;
         private const uint CreateNoWindow = 0x08000000;
         private const uint MonitorDefaultToNull = 0;
         private const int DpiTypeEffective = 0;
@@ -47,15 +53,53 @@ namespace WindowThumbWall.DevelopmentLauncher
             }
         }
 
-        private static DisplaySnapshot ResolveDisplayInDevicePixels(string exactDeviceName)
+        public static string SelectSingleDisplayName(string[] names)
+        {
+            if (names == null || names.Length != 1 || string.IsNullOrWhiteSpace(names[0]))
+                throw new InvalidOperationException("Single-monitor mode requires exactly one active display.");
+            return names[0];
+        }
+
+        public static DisplaySnapshot ResolveSingleDisplay()
+        {
+            IntPtr previousContext = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            if (previousContext == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not enumerate displays in device pixels.");
+            try
+            {
+                return ResolveDisplayInDevicePixels(null);
+            }
+            finally
+            {
+                SetThreadDpiAwarenessContext(previousContext);
+            }
+        }
+
+        private static DisplaySnapshot ResolveDisplayInDevicePixels(string? exactDeviceName)
         {
             DisplaySnapshot? match = null;
             string? callbackError = null;
+            var names = new List<string>();
             MonitorEnumProc callback = (monitor, _, _, _) =>
             {
                 var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>(), DeviceName = string.Empty };
-                if (!GetMonitorInfo(monitor, ref info) ||
-                    !string.Equals(info.DeviceName, exactDeviceName, StringComparison.OrdinalIgnoreCase))
+                if (!GetMonitorInfo(monitor, ref info) || string.IsNullOrWhiteSpace(info.DeviceName))
+                {
+                    if (exactDeviceName == null)
+                    {
+                        callbackError = "Could not identify an active GDI display.";
+                        return false;
+                    }
+                    return true;
+                }
+
+                if (exactDeviceName == null)
+                {
+                    names.Add(info.DeviceName!);
+                    if (names.Count > 1)
+                        return true;
+                }
+                else if (!string.Equals(info.DeviceName, exactDeviceName, StringComparison.OrdinalIgnoreCase))
                     return true;
 
                 if (match != null)
@@ -76,6 +120,10 @@ namespace WindowThumbWall.DevelopmentLauncher
                 {
                     DeviceName = info.DeviceName ?? string.Empty,
                     MonitorHandle = monitor.ToInt64(),
+                    MonitorLeft = info.Monitor.Left,
+                    MonitorTop = info.Monitor.Top,
+                    MonitorRight = info.Monitor.Right,
+                    MonitorBottom = info.Monitor.Bottom,
                     WorkLeft = info.Work.Left,
                     WorkTop = info.Work.Top,
                     WorkRight = info.Work.Right,
@@ -93,6 +141,8 @@ namespace WindowThumbWall.DevelopmentLauncher
             if (!enumerated)
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not enumerate active GDI displays.");
 
+            if (exactDeviceName == null)
+                SelectSingleDisplayName(names.ToArray());
             if (match == null)
                 throw new InvalidOperationException($"The configured GDI display '{exactDeviceName}' is unavailable.");
             if (match.WorkWidth <= 0 || match.WorkHeight <= 0)
@@ -100,32 +150,52 @@ namespace WindowThumbWall.DevelopmentLauncher
             return match;
         }
 
-        public static void RequireTargetAvailable(DisplaySnapshot expected)
+        public static void RequireTargetAvailable(DisplaySnapshot expected) =>
+            RequireTargetAvailable(expected, allowForeground: false);
+
+        public static bool RequireTargetAvailable(DisplaySnapshot expected, bool allowForeground)
         {
-            DisplaySnapshot current = ResolveDisplay(expected.DeviceName);
+            DisplaySnapshot current = allowForeground
+                ? ResolveSingleDisplay()
+                : ResolveDisplay(expected.DeviceName);
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground == IntPtr.Zero)
+                throw new InvalidOperationException("The foreground window could not be verified.");
+            IntPtr foregroundMonitor = MonitorFromWindow(foreground, MonitorDefaultToNull);
+            return ValidateDisplayAccess(expected, current, foregroundMonitor.ToInt64(), allowForeground);
+        }
+
+        public static bool ValidateDisplayAccess(
+            DisplaySnapshot expected, DisplaySnapshot current, long foregroundMonitorHandle, bool allowForeground)
+        {
             if (current.MonitorHandle != expected.MonitorHandle ||
+                !string.Equals(current.DeviceName, expected.DeviceName, StringComparison.OrdinalIgnoreCase) ||
+                current.MonitorLeft != expected.MonitorLeft || current.MonitorTop != expected.MonitorTop ||
+                current.MonitorRight != expected.MonitorRight || current.MonitorBottom != expected.MonitorBottom ||
                 current.WorkLeft != expected.WorkLeft || current.WorkTop != expected.WorkTop ||
                 current.WorkRight != expected.WorkRight || current.WorkBottom != expected.WorkBottom ||
                 current.SystemDpi != expected.SystemDpi || current.TargetDpi != expected.TargetDpi)
                 throw new InvalidOperationException("The target GDI display or work area changed before launch.");
 
-            IntPtr foreground = GetForegroundWindow();
-            if (foreground == IntPtr.Zero)
-                throw new InvalidOperationException("The foreground window could not be verified.");
-            IntPtr foregroundMonitor = MonitorFromWindow(foreground, MonitorDefaultToNull);
-            if (foregroundMonitor == IntPtr.Zero)
+            if (allowForeground && (expected.TargetDpi == 0 || current.TargetDpi == 0))
+                throw new InvalidOperationException("The target display DPI could not be verified.");
+            if (foregroundMonitorHandle == 0)
                 throw new InvalidOperationException("The foreground monitor could not be verified.");
-            if (foregroundMonitor == new IntPtr(expected.MonitorHandle))
+            bool foregroundOnTarget = foregroundMonitorHandle == expected.MonitorHandle;
+            if (foregroundOnTarget && !allowForeground)
                 throw new InvalidOperationException("The configured target display currently contains the foreground window.");
+            return foregroundOnTarget;
         }
 
-        public static Process Launch(string executablePath)
+        public static Process Launch(string executablePath) => Launch(executablePath, allowActivation: false);
+
+        public static Process Launch(string executablePath, bool allowActivation)
         {
             var startup = new StartupInfo
             {
                 Size = Marshal.SizeOf<StartupInfo>(),
                 Flags = StartfUseShowWindow,
-                ShowWindow = SwShowNoActivate
+                ShowWindow = allowActivation ? SwShowNormal : SwShowNoActivate
             };
             var commandLine = new StringBuilder("\"" + executablePath + "\"");
             if (!CreateProcess(executablePath, commandLine, IntPtr.Zero, IntPtr.Zero, false,

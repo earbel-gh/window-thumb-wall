@@ -3,6 +3,7 @@ param(
     [string]$ExecutablePath = '',
     [string]$StateSeedPath = '',
     [string]$DisplayDevice = '\\.\DISPLAY3',
+    [switch]$SingleMonitor,
     [switch]$Preflight
 )
 
@@ -18,8 +19,16 @@ if ($null -eq ($nativeTypeName -as [type])) {
     Add-Type -Path $nativeSource
 }
 
-$display = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveDisplay($DisplayDevice)
-[WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable($display)
+if ($SingleMonitor -and $PSBoundParameters.ContainsKey('DisplayDevice')) {
+    throw 'SingleMonitor and DisplayDevice cannot be combined.'
+}
+$display = if ($SingleMonitor) {
+    [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveSingleDisplay()
+} else {
+    [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveDisplay($DisplayDevice)
+}
+$foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
+    $display, [bool]$SingleMonitor)
 
 if ($Preflight) {
     [pscustomobject]@{
@@ -29,7 +38,8 @@ if ($Preflight) {
         WorkArea = [pscustomobject]@{ Left = $display.WorkLeft; Top = $display.WorkTop; Right = $display.WorkRight; Bottom = $display.WorkBottom }
         SystemDpi = $display.SystemDpi
         TargetDpi = if ($display.TargetDpi -gt 0) { $display.TargetDpi } else { $null }
-        ForegroundTargetInUse = $false
+        ForegroundTargetInUse = $foregroundTargetInUse
+        Mode = if ($SingleMonitor) { 'SingleMonitor' } else { 'DedicatedDisplay' }
     }
     return
 }
@@ -86,10 +96,11 @@ $stateJson = ConvertTo-Json -InputObject $state -Depth 100
 [IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
 
 # Re-read the exact GDI target and foreground ownership immediately before launch.
-[WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable($display)
+$foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
+    $display, [bool]$SingleMonitor)
 $childEnvironment = @{
     WINDOWTHUMBWALL_STATE_PATH = $statePath
-    WINDOWTHUMBWALL_DEVELOPMENT_NO_ACTIVATE = '1'
+    WINDOWTHUMBWALL_DEVELOPMENT_NO_ACTIVATE = if ($SingleMonitor) { '0' } else { '1' }
 }
 $previousEnvironment = @{}
 foreach ($name in $childEnvironment.Keys) {
@@ -99,7 +110,7 @@ try {
     foreach ($name in $childEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
     }
-    $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath)
+    $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath, [bool]$SingleMonitor)
 }
 finally {
     foreach ($name in $previousEnvironment.Keys) {
@@ -116,6 +127,8 @@ finally {
     StatePath = $statePath
     StateSeedPath = $resolvedSeedPath
     DisplayDevice = $display.DeviceName
+    ForegroundTargetInUse = $foregroundTargetInUse
+    Mode = if ($SingleMonitor) { 'SingleMonitor' } else { 'DedicatedDisplay' }
     WorkArea = [pscustomobject]@{ Left = $display.WorkLeft; Top = $display.WorkTop; Right = $display.WorkRight; Bottom = $display.WorkBottom }
     SystemDpi = $display.SystemDpi
     TargetDpi = if ($display.TargetDpi -gt 0) { $display.TargetDpi } else { $null }

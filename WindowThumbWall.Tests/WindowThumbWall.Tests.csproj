@@ -26,6 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\packaging\DevelopmentLauncher.Native.cs" Link="DevelopmentLauncher.Native.cs" />
     <ProjectReference Include="..\\WindowThumbWall.csproj" />
   </ItemGroup>
 
