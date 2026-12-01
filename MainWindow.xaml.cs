@@ -42,7 +42,10 @@ public partial class MainWindow : Window
     private bool _isFullScreen;
     private bool _isLeftPanelCollapsed;
     private WindowChoice? _windowChoice;
-    private sealed record WindowChoice(Guid SlotId);
+    private sealed record WindowChoice(Guid SlotId)
+    {
+        internal bool ChangeOnlyThisTile { get; init; }
+    }
     private readonly WindowSlotRules _slotRules = new();
     private readonly HashSet<ThumbnailSlot> _pinsNeedingChoice = [];
     private sealed record SpecificWindowRow(Guid RuleId, Guid? SlotId, string Label);
@@ -786,6 +789,7 @@ public partial class MainWindow : Window
             intent.Title = info.Title;
             intent.Identity = info.Identity;
             _slotRules.SetRule(intent);
+            AppState.SynchronizeCropSourceAnchor(intent, CropSourceIntents());
             RequestStateSave();
         }
         else if (!AddWindowToMonitor(info, isPinned: true))
@@ -812,6 +816,10 @@ public partial class MainWindow : Window
         int existingIndex = FindSlotIndexBySourceHwnd(info.Handle);
         bool matchingCropSibling = existingIndex >= 0 && previous.CropSourceGroup is Guid group &&
             _slots[existingIndex].Intent?.CropSourceGroup == group;
+        if (!choice.ChangeOnlyThisTile && previous.CropSourceGroup is Guid sharedGroup &&
+            _slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
+                slot.Intent?.CropSourceGroup == sharedGroup && slot.SourceHwnd != info.Handle))
+            return false;
         if ((previous.RuleId != null && _autoAddAppSet.Contains(info.ProcessName)) ||
             (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling &&
                 _slots[existingIndex].Intent is { } existing && !IsTransientAutomatic(existing)))
@@ -820,7 +828,7 @@ public partial class MainWindow : Window
         SlotState replacement = WindowSlotRules.CreateIntent(choice.SlotId, info.ProcessName, info.Title,
             info.Identity!, isAutomatic: false, ruleId: previous.RuleId);
         replacement.SourceCrop = previous.SourceCrop;
-        if (previous.CropSourceGroup is Guid sourceGroup &&
+        if ((!choice.ChangeOnlyThisTile || matchingCropSibling) && previous.CropSourceGroup is Guid sourceGroup &&
             !_slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
                 slot.Intent?.CropSourceGroup == sourceGroup && slot.SourceHwnd != info.Handle))
             replacement.CropSourceGroup = previous.CropSourceGroup;
@@ -832,6 +840,7 @@ public partial class MainWindow : Window
         if (replacement.RuleId != null)
             _slotRules.SetRule(replacement);
 
+        AppState.SynchronizeCropSourceAnchor(replacement, CropSourceIntents());
         UpdateWaitingCropSiblings(replacement, info);
 
         EndWindowChoice();
@@ -859,6 +868,7 @@ public partial class MainWindow : Window
             intent.Title = info.Title;
             intent.Identity = info.Identity;
             intent.LastBindingIdentity = info.Identity;
+            intent.RequireSourceChoice = false;
             if (intent.RuleId != null)
                 _slotRules.SetRule(intent);
         }
@@ -980,7 +990,9 @@ public partial class MainWindow : Window
         {
             int index = pending[i].Index;
             bool groupHasBinding = HasBoundCropSource(states[i]);
-            WindowInfo? match = groupHasBinding
+            WindowInfo? match = states[i].RequireSourceChoice
+                ? null
+                : groupHasBinding
                 ? FindBoundCropSource(states[i])
                 : matches.GetValueOrDefault(i) ?? legacy.GetValueOrDefault(i);
             if (match != null)
@@ -1008,7 +1020,7 @@ public partial class MainWindow : Window
     }
 
     private static bool IsTransientAutomatic(SlotState intent) =>
-        intent.IsAutomatic && intent.SourceCrop == null && intent.CropSourceGroup == null;
+        intent.IsAutomatic && intent.SourceCrop == null && intent.CropSourceGroup == null && !intent.RequireSourceChoice;
 
     private void DissolveSingletonCropGroup(Guid? group)
     {
@@ -1077,7 +1089,7 @@ public partial class MainWindow : Window
             return;
         }
         source.CropSourceGroup = second.CropSourceGroup;
-        BeginCropSelection(index);
+        AppState.SynchronizeCropSourceAnchor(source, CropSourceIntents());
         RequestStateSave();
     }
 
@@ -1130,7 +1142,9 @@ public partial class MainWindow : Window
         if (row.SlotId is Guid slotId)
         {
             var chooseItem = new MenuItem { Header = LocalizedText.Get("menu.chooseWindow") };
-            chooseItem.Click += (_, _) => BeginWindowChoice(slotId);
+            chooseItem.Click += (_, _) => BeginTileWindowChoice(slotId,
+                changeOnlyThisTile: _slots.FirstOrDefault(slot => slot.SlotId == slotId) is
+                    { IsOccupied: true, Intent.CropSourceGroup: not null });
             menu.Items.Add(chooseItem);
         }
         else
@@ -1168,7 +1182,9 @@ public partial class MainWindow : Window
         SaveRuleChange();
     }
 
-    private void BeginWindowChoice(Guid slotId)
+    private void BeginWindowChoice(Guid slotId) => BeginTileWindowChoice(slotId, changeOnlyThisTile: false);
+
+    private void BeginTileWindowChoice(Guid slotId, bool changeOnlyThisTile)
     {
         int index = FindSlotIndex(slotId);
         if (index < 0 || _slots[index].Intent == null)
@@ -1178,8 +1194,12 @@ public partial class MainWindow : Window
         if (_isFullScreen)
             ToggleFullScreen();
         SetLeftPanelCollapsed(false);
-        _windowChoice = new WindowChoice(slotId);
-        FilterLabel.Text = LocalizedText.Get("label.chooseWindowForSlot");
+        _windowChoice = new WindowChoice(slotId) { ChangeOnlyThisTile = changeOnlyThisTile };
+        FilterLabel.Text = LocalizedText.Get(changeOnlyThisTile
+            ? "label.chooseWindowForTile"
+            : _slots[index].IsUnresolved && _slots[index].Intent?.CropSourceGroup != null
+                ? "label.chooseWindowForSource"
+                : "label.chooseWindowForSlot");
         RuleNotice.Visibility = Visibility.Collapsed;
         FilterBox.Focus();
     }
@@ -1583,7 +1603,10 @@ public partial class MainWindow : Window
             if (slot.Intent is { } intent && !IsTransientAutomatic(intent))
             {
                 if (slot.Identity is WindowIdentity identity)
+                {
                     intent.LastBindingIdentity = identity.WithoutHandle();
+                    AppState.SynchronizeCropSource(intent, CropSourceIntents());
+                }
                 SetUnresolvedSlot(i, intent);
                 RequestStateSave();
             }
@@ -1628,6 +1651,7 @@ public partial class MainWindow : Window
         if (!_slots[idx].Assign(binding, info.Title, info.ProcessName, info.Identity!, intent, intent.SourceCrop))
             return false;
 
+        AppState.SynchronizeCropSource(intent, CropSourceIntents());
         if (previousSource != IntPtr.Zero && previousSource != info.Handle &&
             !_slots.Any(slot => slot.SourceHwnd == previousSource))
             ClearWindowAttentionState(previousSource);
@@ -1641,6 +1665,10 @@ public partial class MainWindow : Window
         QueueNotificationAttentionSync();
         return true;
     }
+
+    private IEnumerable<SlotState> CropSourceIntents() =>
+        _slots.Select(slot => slot.Intent).OfType<SlotState>()
+            .Concat(_pendingRestore?.Slots ?? []);
 
     private void SetUnresolvedSlot(int idx, SlotState saved, bool needsChoice = false)
     {
@@ -1910,10 +1938,20 @@ public partial class MainWindow : Window
             addCrop.Click += (_, _) => AddSecondCropTile(slotId);
             menu.Items.Add(addCrop);
         }
-        if (_slots[idx].Intent != null)
+        if (_slots[idx].Intent is SlotState intent)
         {
-            var chooseWindowItem = new MenuItem { Header = LocalizedText.Get("menu.chooseWindow") };
-            chooseWindowItem.Click += (_, _) => BeginWindowChoice(slotId);
+            if (_slots[idx].IsUnresolved && intent.CropSourceGroup != null)
+            {
+                var chooseSource = new MenuItem { Header = LocalizedText.Get("menu.chooseSharedSource") };
+                chooseSource.Click += (_, _) => BeginWindowChoice(slotId);
+                menu.Items.Add(chooseSource);
+            }
+
+            var chooseWindowItem = new MenuItem
+            {
+                Header = LocalizedText.Get(intent.CropSourceGroup != null ? "menu.changeTileWindow" : "menu.chooseWindow")
+            };
+            chooseWindowItem.Click += (_, _) => BeginTileWindowChoice(slotId, changeOnlyThisTile: intent.CropSourceGroup != null);
             menu.Items.Add(chooseWindowItem);
         }
 

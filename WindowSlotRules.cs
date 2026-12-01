@@ -60,6 +60,7 @@ internal sealed class WindowSlotRules
         return new SlotState
         {
             CropSourceGroup = intent.CropSourceGroup,
+            RequireSourceChoice = intent.RequireSourceChoice,
             SlotId = intent.SlotId,
             RuleId = rule.RuleId,
             IsPinned = true,

@@ -55,13 +55,21 @@ After an upgrade, previous wall entries without window identity remain in place.
 1. Launch WindowThumbWall.
 2. Double-click an open window to add just that window to the wall without creating a rule. Right-click an open window to create a specific-window or app-wide auto-add rule. Right-click saved rules below the picker to remove them or choose a replacement window.
 3. Click a thumbnail to bring the original window to the foreground.
-4. Right-click a tile to select or reset its crop, add a second crop tile for the same window, or remove the tile. Each source window supports up to two tiles, with independently saved crops that are not enlarged beyond native pixels. Selecting a crop exits fullscreen and opens the sidebar so instructions remain visible; press Esc to cancel.
+4. Right-click a tile to **Add another tile** for the same source window, or **Select crop** on either tile. The new tile initially shows the full window; each tile has an independent crop and **Reset crop**. Selecting a crop exits fullscreen and opens the sidebar so instructions remain visible; press Esc to cancel without changing the crop. Each source window supports up to two tiles, and crops are not enlarged beyond native pixels.
+   If a shared source is missing, choose **Choose source for both tiles** to reconnect them together, or **Change window for this tile** to detach just one. Removing a tile leaves the other intact.
 5. When a monitored app flashes on the taskbar or a Windows notification resolves to it uniquely, its thumbnail border flashes red in the wall.
 6. When notification matching leaves several monitored candidates, those candidate borders flash orange, except candidates from an app that is already flashing red from a taskbar signal.
 7. The cell whose source window is currently active shows a steady white border.
 8. Press Enter to toggle fullscreen.
 9. Press Esc to leave fullscreen.
 10. Open the shortcut guide from the lower-left hint when you need the full control list.
+
+## Crop tile behavior
+
+- **Add and edit:** Adding another tile shows the full source window; select, replace, reset, or cancel each tile's crop independently.
+- **Unavailable source:** Both tiles remain in their grid positions when their source closes. The app reconnects them when it finds an unambiguous match, including after restart; otherwise, choose the source for both.
+- **Change one tile:** Use **Change window for this tile** to detach it and retain its crop. The other tile keeps its existing source and crop.
+- **Remove:** Removing either tile leaves the other in the grid with its crop unchanged.
 
 ## Download Formats
 WindowThumbWall is officially distributed in three formats.
@@ -75,7 +83,7 @@ WindowThumbWall is officially distributed in three formats.
 - No cloud sync.
 - No external data transmission.
 - Local state only, stored on your machine so the app can restore your layout.
-- Saving a version 2 state upgrades it to version 3 and retains the original as `state.json.pre-v3.bak` (or a hash-suffixed backup if that name is already in use). Older releases cannot read version 3 state; restoring a backup also restores the earlier layout without later crops.
+- Saving a version 2 or 3 state upgrades it to version 4 and retains the original as `state.json.pre-v3.bak` or `state.json.pre-v4.bak` (or a hash-suffixed backup if that name is already in use). Older releases cannot read version 4 state; restoring a backup also restores the earlier layout without later edits.
 
 Details: [Privacy Policy](https://tsuchim.github.io/WindowThumbWall/PRIVACY.html)
 

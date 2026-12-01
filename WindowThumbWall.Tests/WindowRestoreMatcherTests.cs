@@ -3,6 +3,23 @@ namespace WindowThumbWall.Tests;
 public sealed class WindowRestoreMatcherTests
 {
     [Fact]
+    public void Match_RequiresExplicitSourceChoiceForMigratedAmbiguousCropGroup()
+    {
+        Guid group = Guid.NewGuid();
+        SlotState[] tiles =
+        [
+            new() { CropSourceGroup = group, RequireSourceChoice = true, ProcessName = "chrome",
+                Title = "Dashboard", Identity = Identity(11, 42, 123) },
+            new() { CropSourceGroup = group, RequireSourceChoice = true, ProcessName = "chrome",
+                Title = "Dashboard", Identity = Identity(11, 42, 123) }
+        ];
+        var choices = new HashSet<int>();
+
+        Assert.Empty(WindowRestoreMatcher.Match(tiles, [Window(22, "Dashboard", Identity(22, 84, 456))], choices));
+        Assert.Equal([0, 1], choices.Order());
+    }
+
+    [Fact]
     public void Match_ReturnsBothTilesForAnExplicitSharedSource()
     {
         Guid group = Guid.NewGuid();

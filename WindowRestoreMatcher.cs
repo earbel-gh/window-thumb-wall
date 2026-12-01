@@ -18,6 +18,21 @@ internal static class WindowRestoreMatcher
         ISet<int>? needsChoice = null,
         IReadOnlySet<IntPtr>? unavailableHandles = null)
     {
+        if (savedSlots.Any(slot => slot.RequireSourceChoice))
+        {
+            var eligible = savedSlots.Select((slot, index) => (slot, index))
+                .Where(entry => !entry.slot.RequireSourceChoice).ToArray();
+            foreach (var entry in savedSlots.Select((slot, index) => (slot, index))
+                         .Where(entry => entry.slot.RequireSourceChoice))
+                needsChoice?.Add(entry.index);
+            var eligibleChoices = new HashSet<int>();
+            var eligibleMatches = Match(eligible.Select(entry => entry.slot).ToArray(), windows,
+                eligibleChoices, unavailableHandles);
+            foreach (int index in eligibleChoices)
+                needsChoice?.Add(eligible[index].index);
+            return eligibleMatches.ToDictionary(pair => eligible[pair.Key].index, pair => pair.Value);
+        }
+
         if (!savedSlots.Any(slot => slot.CropSourceGroup != null))
             return MatchDistinct(savedSlots, windows, needsChoice, unavailableHandles);
 
