@@ -1923,8 +1923,16 @@ public partial class MainWindow : Window
     {
         if (sender is not Border { Tag: int idx } || idx >= _slots.Count) return;
 
-        Guid slotId = _slots[idx].SlotId;
         CancelCropSelection();
+        ContextMenu menu = CreateCellMenu(idx);
+        menu.PlacementTarget = (FrameworkElement)sender;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private ContextMenu CreateCellMenu(int idx)
+    {
+        Guid slotId = _slots[idx].SlotId;
         var menu = new ContextMenu();
         PopulateCropMenu(menu, idx);
         if (_slots[idx].IsOccupied && _slots[idx].Intent is { } source)
@@ -1963,9 +1971,7 @@ public partial class MainWindow : Window
 
         menu.Items.Add(clearItem);
         menu.Items.Add(exitFullScreenItem);
-        menu.PlacementTarget = (FrameworkElement)sender;
-        menu.IsOpen = true;
-        e.Handled = true;
+        return menu;
     }
 
     private void Cell_DragOver(object sender, DragEventArgs e)

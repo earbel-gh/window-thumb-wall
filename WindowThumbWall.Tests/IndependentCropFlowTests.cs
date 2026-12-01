@@ -11,6 +11,27 @@ namespace WindowThumbWall.Tests;
 [Collection("Crop UI isolated state")]
 public sealed class IndependentCropFlowTests
 {
+    [Fact]
+    public void AddAnotherTileMenuDisablesAtLimitAndReenablesAfterRemoval()
+    {
+        WithWindow(window =>
+        {
+            Guid group = Guid.NewGuid();
+            var (first, _) = AddTile(window, NewState(group, Crop(0.1)));
+            MenuItem add = AddMenu(window, 0);
+            Assert.True(add.IsEnabled);
+
+            var (second, _) = AddTile(window, NewState(group, Crop(0.4)));
+            Assert.False(AddMenu(window, 0).IsEnabled);
+            Assert.False(AddMenu(window, 1).IsEnabled);
+
+            Invoke(window, "RemoveSlot", 1);
+            Assert.Same(first, Assert.Single(Field<List<ThumbnailSlot>>(window, "_slots")));
+            Assert.DoesNotContain(second, Field<List<ThumbnailSlot>>(window, "_slots"));
+            Assert.True(AddMenu(window, 0).IsEnabled);
+        });
+    }
+
     [Theory]
     [InlineData(false, "label.chooseWindowForSource")]
     [InlineData(true, "label.chooseWindowForTile")]
@@ -241,6 +262,13 @@ public sealed class IndependentCropFlowTests
         Title = "Shared dashboard",
         Identity = Identity(handle, pid)
     };
+
+    private static MenuItem AddMenu(MainWindow window, int index)
+    {
+        var menu = (ContextMenu)Invoke(window, "CreateCellMenu", index)!;
+        return Assert.Single(menu.Items.OfType<MenuItem>(),
+            item => Equals(item.Header, LocalizedText.Get("menu.secondCrop")));
+    }
 
     private static void InstallSession(MainWindow window, ThumbnailSlot slot, Border layer)
     {
