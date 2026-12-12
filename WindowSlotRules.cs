@@ -40,6 +40,36 @@ internal sealed class WindowSlotRules
         intent.IsAutomatic = false;
     }
 
+    // Use the proposed group, not the previous group. A tile-only change can
+    // detach from a registered sibling without changing that sibling's rule.
+    private static IEnumerable<SlotState> ChoiceTargets(SlotState chosen, IEnumerable<SlotState> slots)
+    {
+        yield return chosen;
+        if (chosen.CropSourceGroup is Guid group)
+            foreach (SlotState sibling in slots)
+                if (sibling.SlotId != chosen.SlotId && sibling.CropSourceGroup == group)
+                    yield return sibling;
+    }
+
+    internal static bool ConflictsWithAppRule(SlotState chosen, IEnumerable<SlotState> slots,
+        IReadOnlySet<string> autoAddApps) =>
+        autoAddApps.Contains(chosen.ProcessName) &&
+        ChoiceTargets(chosen, slots).Any(tile => tile.RuleId != null);
+
+    internal void ApplySourceChoice(SlotState chosen, IEnumerable<SlotState> slots, bool pin = false)
+    {
+        SlotState[] targets = ChoiceTargets(chosen, slots).ToArray();
+        AppState.SynchronizeCropSourceAnchor(chosen, targets);
+        foreach (SlotState tile in targets)
+        {
+            tile.RequireSourceChoice = false;
+            if (tile.RuleId != null)
+                SetRule(tile);
+        }
+        if (pin && targets.All(tile => tile.RuleId == null))
+            SetRule(chosen);
+    }
+
     internal bool RemoveRule(Guid ruleId, SlotState? intent)
     {
         if (!_rules.Remove(ruleId))

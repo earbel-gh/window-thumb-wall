@@ -781,19 +781,15 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(info.ProcessName) || !IsCurrentWindow(info))
             return false;
 
-        // A reordered second tile must not create another rule for the same window.
-        ThumbnailSlot? existingSlot = _slots
-            .Where(slot => slot.IsOccupied && slot.SourceHwnd == info.Handle)
-            .OrderByDescending(slot => slot.IsPinned)
-            .FirstOrDefault();
+        ThumbnailSlot? existingSlot = _slots.FirstOrDefault(slot =>
+            slot.IsOccupied && slot.SourceHwnd == info.Handle);
         if (existingSlot != null)
         {
             SlotState intent = existingSlot.Intent!;
             intent.ProcessName = info.ProcessName;
             intent.Title = info.Title;
             intent.Identity = info.Identity;
-            _slotRules.SetRule(intent);
-            AppState.SynchronizeCropSourceAnchor(intent, CropSourceIntents());
+            _slotRules.ApplySourceChoice(intent, CropSourceIntents(), pin: true);
             RequestStateSave();
         }
         else if (!AddWindowToMonitor(info, isPinned: true))
@@ -824,9 +820,8 @@ public partial class MainWindow : Window
             _slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
                 slot.Intent?.CropSourceGroup == sharedGroup && slot.SourceHwnd != info.Handle))
             return false;
-        if ((previous.RuleId != null && _autoAddAppSet.Contains(info.ProcessName)) ||
-            (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling &&
-                _slots[existingIndex].Intent is { } existing && !IsTransientAutomatic(existing)))
+        if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling &&
+            _slots[existingIndex].Intent is { } existing && !IsTransientAutomatic(existing))
             return false;
 
         SlotState replacement = WindowSlotRules.CreateIntent(choice.SlotId, info.ProcessName, info.Title,
@@ -836,16 +831,13 @@ public partial class MainWindow : Window
             !_slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
                 slot.Intent?.CropSourceGroup == sourceGroup && slot.SourceHwnd != info.Handle))
             replacement.CropSourceGroup = previous.CropSourceGroup;
-        if (!AssignSlot(slotIndex, info, replacement))
+        if (WindowSlotRules.ConflictsWithAppRule(replacement, CropSourceIntents(), _autoAddAppSet) ||
+            !AssignSlot(slotIndex, info, replacement))
             return false;
 
         if (previous.CropSourceGroup != replacement.CropSourceGroup)
             DissolveSingletonCropGroup(previous.CropSourceGroup);
-        if (replacement.RuleId != null)
-            _slotRules.SetRule(replacement);
-
-        AppState.SynchronizeCropSourceAnchor(replacement, CropSourceIntents());
-        UpdateWaitingCropSiblings(replacement, info);
+        _slotRules.ApplySourceChoice(replacement, CropSourceIntents());
 
         EndWindowChoice();
         if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling)
@@ -857,25 +849,6 @@ public partial class MainWindow : Window
         RefreshSpecificWindowsList();
         SaveRuleChange();
         return true;
-    }
-
-    private void UpdateWaitingCropSiblings(SlotState replacement, WindowInfo info)
-    {
-        if (replacement.CropSourceGroup is not Guid group)
-            return;
-
-        foreach (ThumbnailSlot sibling in _slots.Where(slot =>
-                     slot.IsUnresolved && slot.Intent?.CropSourceGroup == group))
-        {
-            SlotState intent = sibling.Intent!;
-            intent.ProcessName = info.ProcessName;
-            intent.Title = info.Title;
-            intent.Identity = info.Identity;
-            intent.LastBindingIdentity = info.Identity;
-            intent.RequireSourceChoice = false;
-            if (intent.RuleId != null)
-                _slotRules.SetRule(intent);
-        }
     }
 
     private WindowInfo? CaptureCurrentWindow(WindowInfo info)

@@ -240,6 +240,59 @@ public sealed class IndependentCropFlowTests
     }
 
     [Fact]
+    public void SharedChoiceChecksSiblingRuleBeforeBindingButAllowsDetachingUnregisteredTile()
+    {
+        Guid group = Guid.NewGuid();
+        var rules = new WindowSlotRules();
+        SlotState registered = NewState(group, Crop(0.1));
+        rules.SetRule(registered);
+        SlotState second = NewState(group, null);
+        SlotState replacement = NewState(group, null);
+        replacement.SlotId = second.SlotId;
+        replacement.ProcessName = "other";
+        SlotState[] slots = [second, registered];
+        var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "OTHER" };
+
+        Assert.True(WindowSlotRules.ConflictsWithAppRule(replacement, slots, apps));
+        Assert.Equal(registered.ProcessName, Assert.Single(rules.All).ProcessName);
+        replacement.CropSourceGroup = null;
+        Assert.False(WindowSlotRules.ConflictsWithAppRule(replacement, slots, apps));
+        rules.ApplySourceChoice(replacement, [replacement, registered]);
+        Assert.Equal("synthetic", registered.ProcessName);
+        Assert.Equal("synthetic", Assert.Single(rules.All).ProcessName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitReselectionViaSecondTileUpdatesTheOneRuleAndRestoresBoth(bool pinAgain)
+    {
+        Guid group = Guid.NewGuid();
+        var rules = new WindowSlotRules();
+        SlotState registered = NewState(group, Crop(0.1));
+        rules.SetRule(registered);
+        Guid? originalId = registered.RuleId;
+        SlotState second = NewState(group, Crop(0.6));
+        second.Title = "Mountain Observatory";
+        SlotState[] tiles = [second, registered];
+
+        rules.ApplySourceChoice(second, tiles, pinAgain);
+
+        WindowRuleState rule = Assert.Single(rules.All);
+        Assert.Equal(originalId, rule.RuleId);
+        Assert.Equal(second.Title, rule.TitleAnchor);
+        Assert.Null(second.RuleId);
+        Assert.Equal(Crop(0.1), registered.SourceCrop);
+        Assert.Equal(Crop(0.6), second.SourceCrop);
+        var replacement = new WindowInfo
+        {
+            Handle = new IntPtr(33), ProcessName = second.ProcessName,
+            Title = second.Title, Identity = Identity(33, 99)
+        };
+        Assert.Equal(2, WindowRestoreMatcher.Match(tiles.Select(rules.GetMatchState).ToArray(), [replacement]).Count);
+    }
+
+    [Fact]
     public void SavedSharedTilesRestoreTogetherButAmbiguousSourcesRequireChoiceForBoth()
     {
         WithWindow(window =>

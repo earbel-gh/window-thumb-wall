@@ -355,7 +355,7 @@ public sealed class CropUiRouteTests
             sibling.SetUnresolved(waiting);
 
             // Model a successful explicit rebind before the window cache catches up.
-            Invoke(window, "UpdateWaitingCropSiblings", replacement, current);
+            Field<WindowSlotRules>(window, "_slotRules").ApplySourceChoice(replacement, [replacement, waiting]);
             Invoke(window, "RetrySpecificWindowRules");
             Assert.True(sibling.IsUnresolved);
             Invoke(window, "SaveState");
