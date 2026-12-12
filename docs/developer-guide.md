@@ -73,6 +73,12 @@ This mode can show and activate the test window on the current foreground displa
 In an unpackaged run, the saved notification preference remains configurable, but notification attention is unavailable. Settings shows that packaged app identity is required.
 A healthy installed MSIX session uses notification-change events and a 5-second follow-up reconciliation window for near-term toast updates; a 30-second monitor checks permission only. If event subscription fails with RPC HRESULT `0x800706BE` after the initial baseline, the listener enters process-latched snapshot-only recovery. It reads immediately, then every 4 seconds after successful reads; consecutive read failures back off through 4, 8, 16, and 30 seconds. At most one read runs at a time. Recovery does not automatically resubscribe to events, and its snapshots can miss short-lived notifications. Turning the preference off and on starts a fresh baseline but remains snapshot-only until the process exits.
 
+### Shared crop checks
+
+Test both removal orders and restart with a new source process. Remove the registered tile first and verify that the surviving crop reconnects once without a duplicate placeholder. Repeat after reordering and registering the source again.
+
+Restore a version 2 tile without an identity via its application rule, add a second tile, save, then restart the source and wall. Both tiles should reconnect to the same unambiguous source. With two indistinguishable candidates, verify that the wall waits for a choice.
+
 ## Build And Test Split
 Use the supported command split below when working locally.
 

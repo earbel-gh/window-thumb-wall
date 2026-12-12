@@ -570,6 +570,7 @@ public partial class MainWindow : Window
 
         IntPtr sourceHwnd = _slots[idx].SourceHwnd;
         Guid? sourceGroup = _slots[idx].Intent?.CropSourceGroup;
+        Guid? removedRule = _slots[idx].Intent?.RuleId;
         if (_slots.Count(slot => slot.SourceHwnd == sourceHwnd) == 1)
             ClearWindowAttentionState(sourceHwnd);
         _pinsNeedingChoice.Remove(_slots[idx]);
@@ -588,7 +589,7 @@ public partial class MainWindow : Window
         _cellHitLayers.RemoveAt(idx);
         _cellHosts.RemoveAt(idx);
         _slots.RemoveAt(idx);
-        DissolveSingletonCropGroup(sourceGroup);
+        DissolveSingletonCropGroup(sourceGroup, removedRule);
         RefreshSpecificWindowsList();
         _slotAttentionVisualStates.RemoveAt(idx);
         SyncActiveSourceWindow(forceRefresh: true);
@@ -780,8 +781,11 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(info.ProcessName) || !IsCurrentWindow(info))
             return false;
 
-        ThumbnailSlot? existingSlot = _slots.FirstOrDefault(slot =>
-            slot.IsOccupied && slot.SourceHwnd == info.Handle);
+        // A reordered second tile must not create another rule for the same window.
+        ThumbnailSlot? existingSlot = _slots
+            .Where(slot => slot.IsOccupied && slot.SourceHwnd == info.Handle)
+            .OrderByDescending(slot => slot.IsPinned)
+            .FirstOrDefault();
         if (existingSlot != null)
         {
             SlotState intent = existingSlot.Intent!;
@@ -1022,7 +1026,7 @@ public partial class MainWindow : Window
     private static bool IsTransientAutomatic(SlotState intent) =>
         intent.IsAutomatic && intent.SourceCrop == null && intent.CropSourceGroup == null && !intent.RequireSourceChoice;
 
-    private void DissolveSingletonCropGroup(Guid? group)
+    private void DissolveSingletonCropGroup(Guid? group, Guid? removedRule = null)
     {
         if (group == null)
             return;
@@ -1031,8 +1035,19 @@ public partial class MainWindow : Window
             .Where(intent => intent.CropSourceGroup == group)
             .Take(2)
             .ToArray();
-        if (members.Length == 1)
-            members[0].CropSourceGroup = null;
+        if (members.Length != 1)
+            return;
+
+        SlotState survivor = members[0];
+        survivor.CropSourceGroup = null;
+        // The registration survives removal. Keep it attached to its remaining
+        // tile so startup won't create a competing placeholder for that source.
+        if (removedRule != null && survivor.RuleId == null)
+        {
+            survivor.RuleId = removedRule;
+            survivor.IsPinned = true;
+            survivor.IsAutomatic = false;
+        }
     }
 
     private bool CanBindCropSource(SlotState intent, IntPtr handle) =>
@@ -1088,8 +1103,7 @@ public partial class MainWindow : Window
             ShowCropUnavailable();
             return;
         }
-        source.CropSourceGroup = second.CropSourceGroup;
-        AppState.SynchronizeCropSourceAnchor(source, CropSourceIntents());
+        AppState.LinkCropTiles(source, second, identity);
         RequestStateSave();
     }
 

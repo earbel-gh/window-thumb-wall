@@ -180,6 +180,66 @@ public sealed class IndependentCropFlowTests
     }
 
     [Fact]
+    public void RemovingRegisteredTileKeepsOneRestoreTargetWithItsOriginalRule()
+    {
+        WithWindow(window =>
+        {
+            Guid group = Guid.NewGuid();
+            SlotState source = NewState(group, Crop(0.1));
+            Field<WindowSlotRules>(window, "_slotRules").SetRule(source);
+            AddTile(window, source);
+            SlotState survivor = NewState(group, Crop(0.4));
+            AddTile(window, survivor);
+            Invoke(window, "RemoveSlot", 0);
+            Invoke(window, "SaveState");
+
+            AppState state = AppState.Load();
+            Assert.Equal(source.RuleId, Assert.Single(state.SpecificWindowRules).RuleId);
+            var restored = new MainWindow { ShowActivated = false };
+            try
+            {
+                Invoke(restored, "RestorePanelLayout");
+                Invoke(restored, "RestoreSlots");
+                var tile = Assert.Single(Field<List<ThumbnailSlot>>(restored, "_slots"));
+                Assert.Equal(survivor.SlotId, tile.SlotId);
+                Assert.Equal(survivor.SourceCrop, tile.SourceCrop);
+                Assert.Equal(source.RuleId, tile.Intent!.RuleId);
+                Assert.True(tile.IsPinned);
+                Assert.Null(tile.Intent.CropSourceGroup);
+            }
+            finally { restored.Close(); }
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AddingSecondTileFillsOnlyMissingRestorationIdentity(bool legacy)
+    {
+        Guid group = Guid.NewGuid();
+        SlotState source = NewState(group, Crop(0.1));
+        source.CropSourceGroup = null;
+        if (legacy)
+            source.Identity = null;
+        WindowIdentity captured = Identity(22, 84);
+        WindowIdentity expected = source.Identity ?? captured;
+        SlotState second = NewState(group, null);
+        second.Identity = captured;
+
+        AppState.LinkCropTiles(source, second, captured);
+
+        SlotState[] tiles = [source, second];
+        Assert.All(tiles, tile =>
+        {
+            Assert.Same(expected, tile.Identity);
+            Assert.Same(captured, tile.LastBindingIdentity);
+            Assert.Equal(group, tile.CropSourceGroup);
+        });
+        Assert.Null(second.SourceCrop);
+        Assert.Equal(2, WindowRestoreMatcher.Match(tiles, [Source(33, 99)]).Count);
+    }
+
+    [Fact]
     public void SavedSharedTilesRestoreTogetherButAmbiguousSourcesRequireChoiceForBoth()
     {
         WithWindow(window =>

@@ -281,6 +281,15 @@ internal sealed class AppState
         }
     }
 
+    internal static void LinkCropTiles(SlotState source, SlotState second, WindowIdentity verifiedIdentity)
+    {
+        // Only an explicit, successful addition may fill a missing legacy anchor.
+        source.Identity ??= verifiedIdentity;
+        source.LastBindingIdentity = verifiedIdentity;
+        source.CropSourceGroup = second.CropSourceGroup;
+        SynchronizeCropSourceAnchor(source, [second]);
+    }
+
     internal static void SynchronizeCropSourceAnchor(SlotState authoritative, IEnumerable<SlotState> slots)
     {
         if (authoritative.CropSourceGroup is not Guid group || group == Guid.Empty)
