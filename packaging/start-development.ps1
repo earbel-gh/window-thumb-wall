@@ -101,6 +101,7 @@ foreach ($name in $childEnvironment.Keys) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 [IO.Directory]::CreateDirectory($profilePath) | Out-Null
+$launchAttempted = $false
 try {
     try {
         [IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
@@ -109,8 +110,15 @@ try {
         }
         $foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
             $display, [bool]$SingleMonitor)
+        $launchAttempted = $true
+        $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath, [bool]$SingleMonitor)
     }
     catch {
+        # A handle lookup can fail after CreateProcessW succeeded. Keep that child's state.
+        if ($launchAttempted -and
+            $_.Exception.GetBaseException() -isnot [WindowThumbWall.DevelopmentLauncher.ProcessNotStartedException]) {
+            throw
+        }
         # No child was started. Never recursively remove unexpected files.
         try {
             [IO.File]::Delete($statePath)
@@ -118,7 +126,6 @@ try {
         } catch { Write-Warning "Could not remove the unused development profile at $profilePath." }
         throw
     }
-    $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath, [bool]$SingleMonitor)
 }
 finally {
     foreach ($name in $previousEnvironment.Keys) {

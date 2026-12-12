@@ -26,6 +26,12 @@ namespace WindowThumbWall.DevelopmentLauncher
         public int WorkHeight => WorkBottom - WorkTop;
     }
 
+    public sealed class ProcessNotStartedException : Win32Exception
+    {
+        internal ProcessNotStartedException(int error)
+            : base(error, "CreateProcessW could not start WindowThumbWall.") { }
+    }
+
     public static class NativeLauncher
     {
         private const uint StartfUseShowWindow = 0x00000001;
@@ -203,7 +209,7 @@ namespace WindowThumbWall.DevelopmentLauncher
             if (!CreateProcess(executablePath, commandLine, IntPtr.Zero, IntPtr.Zero, false,
                 CreateNoWindow, IntPtr.Zero, System.IO.Path.GetDirectoryName(executablePath),
                 ref startup, out ProcessInformation child))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW could not start WindowThumbWall.");
+                throw new ProcessNotStartedException(Marshal.GetLastWin32Error());
 
             try
             {
