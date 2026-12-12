@@ -58,8 +58,11 @@ gh workflow run build-release-artifacts.yml --ref main -f verify_previous_msi_up
 Record both run IDs and attempts, the package and Store bundle hashes from the
 summaries, the verifier result, PR, final reviewed head, and main commit and
 tree. A failed or skipped required step, mismatched source, or uncertain result
-keeps the release incomplete. Request approval for the exact public release
-only after this evidence is complete.
+keeps the release incomplete. Verify that the owner's publication authority
+covers the release scope after this evidence is complete. A standing
+authorization conditioned on these quality and procedure gates is sufficient;
+do not ask the owner to approve the same covered operation again. Authorization
+does not replace any required test, review, provenance or protection check.
 
 ### Evidence after the tag
 
@@ -159,8 +162,9 @@ How they are used:
 Each file can contain short markdown bullets or short prose describing what changed in that release. The metadata generator embeds that content into the generated release assets.
 
 ## Tag and Push
-After approval for the exact version, rerun the preflight immediately before
-creating the signed tag. Set the approved version, both hosted run IDs, and
+Once publication authority covers the version and all release gates pass,
+rerun the preflight immediately before creating the signed tag. Set the
+release version, both hosted run IDs, and
 the merged pull request number. Use the repository's trusted SSH signer and
 verify the tag against its reviewed commit before pushing. Run the block as
 a unit.

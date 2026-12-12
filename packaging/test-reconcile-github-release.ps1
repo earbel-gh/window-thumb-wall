@@ -37,7 +37,7 @@ function New-MockApi {
     $releaseId = $script:FixtureReleaseId
     return {
         param($Method, $Uri, $Body, $FilePath, $OutPath, $Accept)
-        $script:FixtureRequests += ,([pscustomobject]@{ Method = $Method; Uri = $Uri })
+        $State.Requests += ,([pscustomobject]@{ Method = $Method; Uri = $Uri; Accept = $Accept; FilePath = $FilePath })
         $releasesUri = "$baseUri/repos/$repository/releases"
         $releaseUri = "$baseUri/repos/$repository/releases/$releaseId"
         $assetsUri = "$releaseUri/assets?per_page=100"
@@ -65,6 +65,15 @@ function New-MockApi {
             $encodedName = ([uri]$Uri).Query -replace '^\?name=', ''
             $name = [uri]::UnescapeDataString($encodedName)
             if ($State.Assets.ContainsKey($name)) { throw "Mock rejected duplicate upload: $name" }
+            if ($Accept -cne 'application/json') {
+                return [pscustomobject]@{
+                    StatusCode = 415
+                    Data = [pscustomobject]@{ message = "Unsupported 'Accept' header: '$Accept'." }
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+                throw 'Mock upload did not receive a binary file.'
+            }
             $bytes = [IO.File]::ReadAllBytes($FilePath)
             $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
             $asset = [pscustomobject]@{ id = $State.NextAssetId; name = $name; size = $bytes.Length; digest = "sha256:$hash" }
@@ -85,10 +94,10 @@ function New-MockApi {
 }
 
 function Invoke-Fixture {
-    param([Parameter(Mandatory)]$State)
-    $script:FixtureRequests = @()
-    $api = New-MockApi -State $State
-    Invoke-GitHubDraftReleaseReconcile -Api $api -BaseUri $script:FixtureBaseUri -Repo $script:FixtureRepository `
+    param([Parameter(Mandatory)]$State, [scriptblock]$Api)
+    $State.Requests = @()
+    if ($null -eq $Api) { $Api = New-MockApi -State $State }
+    Invoke-GitHubDraftReleaseReconcile -Api $Api -BaseUri $script:FixtureBaseUri -Repo $script:FixtureRepository `
         -ReleaseTag $script:FixtureTag -FrozenTagObject $script:FixtureTagObject -FrozenCommit $script:FixtureCommit `
         -FrozenTree $script:FixtureTree -BundleDirectory $script:FixtureDirectory
 }
@@ -116,7 +125,35 @@ try {
     $state = @{ Release = $null; Assets = @{}; Bytes = @{}; UploadCount = 0; NextAssetId = 1000 }
     Invoke-Fixture -State $state
     if (-not $state.Release -or $state.Assets.Count -ne 7 -or $state.UploadCount -ne 7) { throw 'Initial draft creation did not upload the exact seven assets.' }
+    $initialUploadRequests = @($state.Requests | Where-Object { $_.Method -eq 'POST' -and $_.Uri -like 'https://uploads.github.invalid/*' })
+    if ($initialUploadRequests.Count -ne 7 -or
+        @($initialUploadRequests | Where-Object { $_.Accept -cne 'application/json' -or [string]::IsNullOrWhiteSpace($_.FilePath) }).Count -ne 0) {
+        throw 'The upload protocol did not request JSON responses with binary file inputs.'
+    }
     Write-Output 'PASS initial draft and seven verified assets'
+    Write-Output 'PASS asset uploads negotiate JSON responses'
+
+    $wrongNegotiation = @{ Release = $state.Release; Assets = @{}; Bytes = @{}; UploadCount = 0; NextAssetId = 1500 }
+    $wrongNegotiationName = [string]($state.Assets.Keys | Select-Object -First 1)
+    foreach ($name in $state.Assets.Keys) {
+        if ($name -ceq $wrongNegotiationName) { continue }
+        $asset = $state.Assets[$name]
+        $wrongNegotiation.Assets[$name] = Copy-FixtureAsset $asset
+        $wrongNegotiation.Bytes[[long]$asset.id] = [IO.File]::ReadAllBytes((Join-Path $directory $name))
+    }
+    $innerApi = New-MockApi -State $wrongNegotiation
+    $preFixAcceptApi = {
+        param($Method, $Uri, $Body, $FilePath, $OutPath, $Accept)
+        if ($Method -eq 'POST' -and $Uri -like 'https://uploads.github.invalid/*') { $Accept = 'application/octet-stream' }
+        & $innerApi $Method $Uri $Body $FilePath $OutPath $Accept
+    }.GetNewClosure()
+    $protocolFailure = $null
+    try { Invoke-Fixture -State $wrongNegotiation -Api $preFixAcceptApi } catch { $protocolFailure = $_.Exception.Message }
+    if (-not $protocolFailure -or $protocolFailure -notmatch 'HTTP 415' -or $protocolFailure -match 'Unsupported.*Accept') {
+        throw 'The unsupported upload negotiation did not report HTTP 415 without exposing the response body.'
+    }
+    if ($wrongNegotiation.UploadCount -ne 0) { throw 'An upload with unsupported response negotiation changed the draft.' }
+    Write-Output 'PASS unsupported upload Accept returns safe HTTP 415 diagnostic'
 
     $partial = @{ Release = $state.Release; Assets = @{}; Bytes = @{}; UploadCount = 0; NextAssetId = 2000 }
     foreach ($name in @($state.Assets.Keys | Select-Object -First 3)) {
@@ -199,10 +236,20 @@ try {
     }
 
     function Invoke-WebRequest {
-        param([string]$Uri, [string]$Method, [hashtable]$Headers, [switch]$SkipHttpErrorCheck,
-            [string]$OutFile, [switch]$PassThru, [int]$MaximumRedirection)
+        param([string]$Uri, [string]$Method, [hashtable]$Headers, [object]$Body, [string]$ContentType,
+            [string]$InFile, [switch]$SkipHttpErrorCheck, [string]$OutFile, [switch]$PassThru,
+            [int]$MaximumRedirection)
         if ($Method -eq 'POST' -and (!$PSBoundParameters.ContainsKey('MaximumRedirection') -or $MaximumRedirection -ne 0)) {
             throw 'A write request followed HTTP redirects.'
+        }
+        if ($Method -eq 'POST' -and $Uri -like 'https://uploads.github.com/*') {
+            $script:AdapterUploadAccept = [string]$Headers.Accept
+            $script:AdapterUploadContentType = $ContentType
+            $script:AdapterUploadFilePath = $InFile
+            if ($Headers.Accept -cne 'application/json') {
+                return [pscustomobject]@{ StatusCode = 415; Content = "Unsupported 'Accept' header: '$($Headers.Accept)'." }
+            }
+            return [pscustomobject]@{ StatusCode = 201; Content = '{}' }
         }
         if ($OutFile) {
             if (!$PassThru) { return }
@@ -219,6 +266,18 @@ try {
     $reply = Invoke-GitHubReleaseApi -Method GET -Uri 'https://api.github.com/repos/fixture/window-thumb-wall/releases/assets/1' -OutPath $binaryFile
     if ($reply.StatusCode -ne 200 -or (Get-Item -LiteralPath $binaryFile).Length -ne 3) { throw 'The binary download lost its HTTP result or content.' }
     $null = Invoke-GitHubReleaseApi -Method POST -Uri 'https://api.github.com/repos/fixture/window-thumb-wall/releases'
+    $transportUploadUri = 'https://uploads.github.com/repos/fixture/window-thumb-wall/releases/43/assets?name=fixture.zip'
+    $rejectedUpload = Invoke-GitHubReleaseApi -Method POST -Uri $transportUploadUri -FilePath $binaryFile -Accept 'application/octet-stream'
+    if ($rejectedUpload.StatusCode -ne 415 -or $script:AdapterUploadAccept -cne 'application/octet-stream' -or
+        $script:AdapterUploadContentType -cne 'application/octet-stream' -or $script:AdapterUploadFilePath -cne $binaryFile) {
+        throw 'The REST adapter did not preserve the simulated 415 negotiation failure and binary request headers.'
+    }
+    $acceptedUpload = Invoke-GitHubReleaseApi -Method POST -Uri $transportUploadUri -FilePath $binaryFile -Accept 'application/json'
+    if ($acceptedUpload.StatusCode -ne 201 -or $script:AdapterUploadAccept -cne 'application/json' -or
+        $script:AdapterUploadContentType -cne 'application/octet-stream' -or $script:AdapterUploadFilePath -cne $binaryFile) {
+        throw 'The REST adapter did not negotiate JSON while retaining the binary request Content-Type.'
+    }
+    Write-Output 'PASS REST adapter reproduces HTTP 415 and accepts JSON with binary Content-Type'
     Assert-Throws -Name 'reject credential forwarding to another origin' -Action {
         Invoke-GitHubReleaseApi -Method POST -Uri 'https://unrelated.invalid/upload'
     }
