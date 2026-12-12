@@ -2,13 +2,15 @@ using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
+using System.Security.Cryptography;
 
 namespace WindowThumbWall;
 
 internal sealed class AppState
 {
     internal const string StatePathOverrideEnvironmentVariable = "WINDOWTHUMBWALL_STATE_PATH";
-    internal const int CurrentSchemaVersion = 2;
+    internal const int CurrentSchemaVersion = 4;
     private static readonly TimeSpan StateWriteLockTimeout = TimeSpan.FromSeconds(5);
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -19,7 +21,9 @@ internal sealed class AppState
     [JsonIgnore]
     internal bool CanSaveSource { get; set; } = true;
     [JsonIgnore]
-    internal bool NeedsMigrationBackup { get; set; }
+    internal bool NeedsMigrationBackup => MigrationBackupVersion != null;
+    [JsonIgnore]
+    private int? MigrationBackupVersion { get; set; }
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public List<SlotState> Slots { get; set; } = [];
@@ -69,34 +73,41 @@ internal sealed class AppState
                 throw new JsonException("WindowThumbWall state must be an object.");
 
             JsonElement root = document.RootElement;
+            RequireUniqueJsonProperties(root);
             bool hasVersion = root.TryGetProperty(nameof(SchemaVersion), out JsonElement versionElement);
-            AppState state = JsonSerializer.Deserialize<AppState>(json, JsonOptions)
+            int version = 0;
+            if (hasVersion && (versionElement.ValueKind != JsonValueKind.Number ||
+                !versionElement.TryGetInt32(out version) || (version != 2 && version != 3 && version != CurrentSchemaVersion)))
+                throw new JsonException("WindowThumbWall state has an unsupported schema version.");
+
+            string hydratedJson = version == CurrentSchemaVersion ? HydrateSharedSources(root) : json;
+            AppState state = JsonSerializer.Deserialize<AppState>(hydratedJson, JsonOptions)
                 ?? throw new JsonException("WindowThumbWall state is empty.");
             if (state.Slots == null || state.AutoAddApps == null || state.Slots.Any(slot => slot == null))
                 throw new JsonException("WindowThumbWall state has an invalid layout.");
 
-            bool migrated = !hasVersion;
-            if (migrated)
+            bool migrated = !hasVersion || version != CurrentSchemaVersion;
+            if (!hasVersion)
             {
                 MigrateLegacyState(state);
             }
             else
             {
-                if (versionElement.ValueKind != JsonValueKind.Number ||
-                    !versionElement.TryGetInt32(out int version) || version != CurrentSchemaVersion)
-                    throw new JsonException("WindowThumbWall state has an unsupported schema version.");
                 if (state.SpecificWindowRules == null)
                     throw new JsonException("WindowThumbWall state has an invalid rule list.");
-                ValidateVersion2State(state);
+                if (version == 3)
+                    MigrateVersion3CropSources(state);
+                state.SchemaVersion = CurrentSchemaVersion;
             }
+            ValidateState(state);
 
             state.SourcePath = path;
             state.SourceRevision = bytes;
             state.CanSaveSource = true;
-            state.NeedsMigrationBackup = migrated;
+            state.MigrationBackupVersion = !hasVersion ? 2 : version == 2 ? 3 : version == 3 ? 4 : null;
             return new AppStateLoadResult(state, AppStateLoadStatus.Loaded, CanSave: true, Migrated: migrated);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)
         {
             return FailedLoad(path, null, ex);
         }
@@ -136,11 +147,12 @@ internal sealed class AppState
 
             if (SchemaVersion != CurrentSchemaVersion || SpecificWindowRules == null || Slots == null || AutoAddApps == null)
                 return AppStateSaveStatus.Failed;
-            ValidateVersion2State(this);
+            ValidateState(this);
 
-            byte[] data = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
+            byte[] data = SerializeForPersistence();
 
-            if (NeedsMigrationBackup && observed != null && !EnsureMigrationBackup(path, observed))
+            if (MigrationBackupVersion is int backupVersion &&
+                (observed == null || !EnsureMigrationBackup(path, observed, backupVersion)))
                 return AppStateSaveStatus.Failed;
 
             tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -149,7 +161,7 @@ internal sealed class AppState
             tempPath = null;
             SourceRevision = data;
             SourcePath = path;
-            NeedsMigrationBackup = false;
+            MigrationBackupVersion = null;
             CanSaveSource = true;
             return AppStateSaveStatus.Saved;
         }
@@ -178,13 +190,13 @@ internal sealed class AppState
         {
             if (SchemaVersion != CurrentSchemaVersion || SpecificWindowRules == null || Slots == null || AutoAddApps == null)
                 return false;
-            ValidateVersion2State(this);
+            ValidateState(this);
             string fullPath = Path.GetFullPath(path);
             string? directory = Path.GetDirectoryName(fullPath);
             if (string.IsNullOrEmpty(directory))
                 return false;
             Directory.CreateDirectory(directory);
-            byte[] data = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
+            byte[] data = SerializeForPersistence();
             using (var stream = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 createdPath = fullPath;
@@ -222,7 +234,7 @@ internal sealed class AppState
             }
             SourcePath = latest.State.SourcePath;
             SourceRevision = latest.State.SourceRevision;
-            NeedsMigrationBackup = latest.State.NeedsMigrationBackup;
+            MigrationBackupVersion = latest.State.MigrationBackupVersion;
         }
 
         SchemaVersion = CurrentSchemaVersion;
@@ -242,6 +254,158 @@ internal sealed class AppState
         return Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "WindowThumbWall", "state.json");
+    }
+
+    internal static void SynchronizeCropSource(SlotState authoritative, IEnumerable<SlotState> slots)
+    {
+        if (authoritative.CropSourceGroup is not Guid group || group == Guid.Empty)
+            return;
+
+        foreach (SlotState slot in slots.Where(slot => slot.CropSourceGroup == group))
+            slot.LastBindingIdentity = authoritative.LastBindingIdentity;
+    }
+
+    private static void MigrateVersion3CropSources(AppState state)
+    {
+        foreach (var group in state.Slots.Where(slot => slot.CropSourceGroup != null)
+                     .GroupBy(slot => slot.CropSourceGroup))
+        {
+            SlotState[] members = group.ToArray();
+            if (members.Length <= SlotState.MaxTilesPerCropSource &&
+                members.Skip(1).Any(slot => !SameSource(members[0], slot)))
+            {
+                foreach (SlotState slot in members)
+                    slot.RequireSourceChoice = true;
+                SynchronizeCropSourceAnchor(members[0], members);
+            }
+        }
+    }
+
+    internal static void LinkCropTiles(SlotState source, SlotState second, WindowIdentity verifiedIdentity)
+    {
+        // Only an explicit, successful addition may fill a missing legacy anchor.
+        source.Identity ??= verifiedIdentity;
+        source.LastBindingIdentity = verifiedIdentity;
+        source.CropSourceGroup = second.CropSourceGroup;
+        SynchronizeCropSourceAnchor(source, [second]);
+    }
+
+    internal static void SynchronizeCropSourceAnchor(SlotState authoritative, IEnumerable<SlotState> slots)
+    {
+        if (authoritative.CropSourceGroup is not Guid group || group == Guid.Empty)
+            return;
+
+        foreach (SlotState slot in slots.Where(slot => slot.CropSourceGroup == group))
+        {
+            slot.ProcessName = authoritative.ProcessName;
+            slot.Title = authoritative.Title;
+            slot.Identity = authoritative.Identity;
+            slot.LastBindingIdentity = authoritative.LastBindingIdentity;
+        }
+    }
+
+    private static readonly string[] SharedSourceFields =
+        [nameof(SlotState.ProcessName), nameof(SlotState.Title), nameof(SlotState.Identity), nameof(SlotState.LastBindingIdentity)];
+
+    private byte[] SerializeForPersistence()
+    {
+        JsonObject root = JsonSerializer.SerializeToNode(this, JsonOptions)!.AsObject();
+        JsonArray persistedSlots = root[nameof(Slots)]!.AsArray();
+        var sources = new JsonArray();
+        var seen = new HashSet<Guid>();
+        for (int i = 0; i < Slots.Count; i++)
+        {
+            SlotState slot = Slots[i];
+            if (slot.CropSourceGroup is not Guid group)
+                continue;
+
+            JsonObject persistedSlot = persistedSlots[i]!.AsObject();
+            if (seen.Add(group))
+            {
+                var source = new JsonObject { ["SourceId"] = JsonValue.Create(group) };
+                foreach (string field in SharedSourceFields)
+                    source[field] = persistedSlot[field]?.DeepClone();
+                sources.Add(source);
+            }
+            foreach (string field in SharedSourceFields)
+                persistedSlot.Remove(field);
+        }
+        root["Sources"] = sources;
+        return JsonSerializer.SerializeToUtf8Bytes(root, JsonOptions);
+    }
+
+    private static string HydrateSharedSources(JsonElement rootElement)
+    {
+        if (!rootElement.TryGetProperty("Sources", out JsonElement sourcesElement) ||
+            sourcesElement.ValueKind != JsonValueKind.Array ||
+            !rootElement.TryGetProperty(nameof(Slots), out JsonElement slotsElement) ||
+            slotsElement.ValueKind != JsonValueKind.Array)
+            throw new JsonException("WindowThumbWall state has invalid shared sources.");
+
+        var sources = new Dictionary<Guid, JsonObject>();
+        foreach (JsonElement element in sourcesElement.EnumerateArray())
+        {
+            if (element.ValueKind != JsonValueKind.Object)
+                throw new JsonException("WindowThumbWall state has an invalid shared source.");
+            if (!element.TryGetProperty("SourceId", out JsonElement id) ||
+                id.ValueKind != JsonValueKind.String || !id.TryGetGuid(out Guid group) || group == Guid.Empty ||
+                SharedSourceFields.Any(field => !element.TryGetProperty(field, out _)) ||
+                element.GetProperty(nameof(SlotState.ProcessName)).ValueKind != JsonValueKind.String ||
+                element.GetProperty(nameof(SlotState.Title)).ValueKind != JsonValueKind.String ||
+                !sources.TryAdd(group, JsonNode.Parse(element.GetRawText())!.AsObject()))
+                throw new JsonException("WindowThumbWall state has an invalid shared source.");
+        }
+
+        JsonObject root = JsonNode.Parse(rootElement.GetRawText())!.AsObject();
+        JsonArray slots = root[nameof(Slots)]!.AsArray();
+        var used = new HashSet<Guid>();
+        int index = 0;
+        foreach (JsonElement slot in slotsElement.EnumerateArray())
+        {
+            if (slot.ValueKind != JsonValueKind.Object)
+                throw new JsonException("WindowThumbWall state has an invalid slot.");
+            if (slot.TryGetProperty(nameof(SlotState.CropSourceGroup), out JsonElement reference) &&
+                reference.ValueKind != JsonValueKind.Null)
+            {
+                if (reference.ValueKind != JsonValueKind.String || !reference.TryGetGuid(out Guid group) ||
+                    !sources.TryGetValue(group, out JsonObject? source) ||
+                    SharedSourceFields.Any(field => slot.TryGetProperty(field, out _)))
+                    throw new JsonException("WindowThumbWall state has an invalid shared source reference.");
+                used.Add(group);
+                JsonObject hydrated = slots[index]!.AsObject();
+                foreach (string field in SharedSourceFields)
+                    hydrated[field] = source[field]?.DeepClone();
+            }
+            index++;
+        }
+        if (used.Count != sources.Count)
+            throw new JsonException("WindowThumbWall state has an unreferenced shared source.");
+
+        root.Remove("Sources");
+        return root.ToJsonString(JsonOptions);
+    }
+
+    private static void RequireUniqueProperties(JsonElement element)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (JsonProperty property in element.EnumerateObject())
+            if (!names.Add(property.Name))
+                throw new JsonException("WindowThumbWall state has duplicate properties.");
+    }
+
+    private static void RequireUniqueJsonProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            RequireUniqueProperties(element);
+            foreach (JsonProperty property in element.EnumerateObject())
+                RequireUniqueJsonProperties(property.Value);
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+                RequireUniqueJsonProperties(item);
+        }
     }
 
     private static void MigrateLegacyState(AppState state)
@@ -298,16 +462,33 @@ internal sealed class AppState
         }
     }
 
-    private static void ValidateVersion2State(AppState state)
+    private static void ValidateState(AppState state)
     {
         if (state.Slots.Any(slot => slot == null) || state.SpecificWindowRules.Any(rule => rule == null))
             throw new JsonException("WindowThumbWall state has an invalid layout.");
 
         var slotIds = new HashSet<Guid>();
+        var cropGroupCounts = new Dictionary<Guid, int>();
+        var cropSources = new Dictionary<Guid, SlotState>();
         foreach (SlotState slot in state.Slots)
         {
             if (slot.SlotId == Guid.Empty || !slotIds.Add(slot.SlotId))
                 throw new JsonException("WindowThumbWall state has a missing or duplicate slot ID.");
+            if (slot.CropSourceGroup is Guid group)
+            {
+                int count = cropGroupCounts.GetValueOrDefault(group) + 1;
+                if (group == Guid.Empty || count > SlotState.MaxTilesPerCropSource ||
+                    slot.ProcessName == null || slot.Title == null)
+                    throw new JsonException("WindowThumbWall state has an invalid crop source group.");
+                cropGroupCounts[group] = count;
+                if (cropSources.TryGetValue(group, out SlotState? source))
+                {
+                    if (!SameSource(source, slot) || source.RequireSourceChoice != slot.RequireSourceChoice)
+                        throw new JsonException("WindowThumbWall state has inconsistent crop source anchors.");
+                }
+                else
+                    cropSources.Add(group, slot);
+            }
         }
 
         var rulesById = new Dictionary<Guid, WindowRuleState>();
@@ -328,12 +509,36 @@ internal sealed class AppState
         }
     }
 
-    private static bool EnsureMigrationBackup(string path, byte[] original)
+    private static bool SameSource(SlotState left, SlotState right) =>
+        string.Equals(left.ProcessName, right.ProcessName, StringComparison.Ordinal) &&
+        string.Equals(left.Title, right.Title, StringComparison.Ordinal) &&
+        SameIdentity(left.Identity, right.Identity) &&
+        SameIdentity(left.LastBindingIdentity, right.LastBindingIdentity);
+
+    private static bool SameIdentity(WindowIdentity? left, WindowIdentity? right) =>
+        ReferenceEquals(left, right) || left != null && right != null &&
+        left.Handle == right.Handle && left.ProcessId == right.ProcessId &&
+        left.ProcessStartTimeUtcTicks == right.ProcessStartTimeUtcTicks &&
+        left.ExecutablePath == right.ExecutablePath && left.WindowClassName == right.WindowClassName &&
+        left.AppUserModelId == right.AppUserModelId;
+
+    private static bool EnsureMigrationBackup(string path, byte[] original, int backupVersion)
     {
-        string backupPath = path + ".pre-v2.bak";
+        string backupPath = path + $".pre-v{backupVersion}.bak";
         if (File.Exists(backupPath))
         {
-            try { return ByteArraysEqual(File.ReadAllBytes(backupPath), original); }
+            try
+            {
+                if (ByteArraysEqual(File.ReadAllBytes(backupPath), original))
+                    return true;
+                if (backupVersion is not (3 or 4))
+                    return false;
+
+                string hash = Convert.ToHexString(SHA256.HashData(original));
+                backupPath = path + $".pre-v{backupVersion}.{hash}.bak";
+                if (File.Exists(backupPath))
+                    return ByteArraysEqual(File.ReadAllBytes(backupPath), original);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 Trace.TraceWarning("Could not inspect WindowThumbWall migration backup: {0}", ex.GetType().Name);
@@ -440,6 +645,11 @@ internal enum AppStateSaveStatus
 
 internal sealed class SlotState
 {
+    internal const int MaxTilesPerCropSource = 2;
+
+    public NormalizedRect? SourceCrop { get; set; }
+    public Guid? CropSourceGroup { get; set; }
+    public bool RequireSourceChoice { get; set; }
     public Guid SlotId { get; set; }
     public Guid? RuleId { get; set; }
     public string ProcessName { get; set; } = string.Empty;

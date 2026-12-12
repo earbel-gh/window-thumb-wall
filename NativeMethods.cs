@@ -27,7 +27,11 @@ internal static class NativeMethods
     internal static extern int DwmUpdateThumbnailProperties(
         IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
 
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmQueryThumbnailSourceSize(IntPtr hThumbnail, out SIZE size);
+
     internal const uint DWM_TNP_RECTDESTINATION = 0x00000001;
+    internal const uint DWM_TNP_RECTSOURCE      = 0x00000002;
     internal const uint DWM_TNP_VISIBLE         = 0x00000008;
 
     // ── Window enumeration & info ────────────────────────────────
@@ -308,6 +312,9 @@ internal static class NativeMethods
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SIZE { public int Width, Height; }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct POINT { public int X, Y; }

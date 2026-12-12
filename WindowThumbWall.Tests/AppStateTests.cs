@@ -1,6 +1,7 @@
 using System.IO;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -92,6 +93,9 @@ public sealed class AppStateTests : IDisposable
         Assert.True(File.Exists(_statePath));
 
         AppState loaded = AppState.Load();
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(_statePath));
+        Assert.Equal(4, document.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal(4, loaded.SchemaVersion);
 
         Assert.Equal(["chrome", "outlook"], loaded.AutoAddApps);
         Assert.True(loaded.IsLeftPanelCollapsed);
@@ -108,6 +112,273 @@ public sealed class AppStateTests : IDisposable
         Assert.Equal(@"C:\Windows\notepad.exe", loaded.Slots[0].Identity?.ExecutablePath);
         Assert.Equal("Notepad", loaded.Slots[0].Identity?.WindowClassName);
         Assert.Equal("notepad.app", loaded.Slots[0].Identity?.AppUserModelId);
+    }
+
+    [Fact]
+    public void SaveWithStatus_RetriesIndependentCropChangesAfterFileUnlock()
+    {
+        Guid group = Guid.NewGuid();
+        var initial = new AppState { Slots = [Tile(), Tile()] };
+        Assert.Equal(AppStateSaveStatus.Saved, initial.SaveWithStatus());
+        byte[] original = File.ReadAllBytes(_statePath);
+
+        AppState state = AppState.LoadWithStatus().State;
+        state.Slots[0].SourceCrop = new() { X = 0.1, Width = 0.3, Height = 1 };
+        state.Slots[1].SourceCrop = new() { X = 0.6, Width = 0.3, Height = 1 };
+        using (File.Open(_statePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Equal(AppStateSaveStatus.Failed, state.SaveWithStatus());
+
+        Assert.Equal(original, File.ReadAllBytes(_statePath));
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        AppState restored = AppState.LoadWithStatus().State;
+        Assert.Equal([0.1, 0.6], restored.Slots.Select(slot => slot.SourceCrop!.X));
+        Assert.All(restored.Slots, slot => Assert.Equal(group, slot.CropSourceGroup));
+
+        SlotState Tile() => new()
+        {
+            SlotId = Guid.NewGuid(), CropSourceGroup = group, ProcessName = "editor", Title = "notes"
+        };
+    }
+
+    [Fact]
+    public void SaveAndLoad_PreservesIndependentCropsInASharedSourceGroup()
+    {
+        Guid group = Guid.NewGuid();
+        Guid firstId = Guid.NewGuid();
+        Guid secondId = Guid.NewGuid();
+        WindowIdentity identity = new() { Handle = 42, ProcessId = 7, ExecutablePath = @"C:\app.exe" };
+        var state = new AppState
+        {
+            Slots = [Tile(firstId, 0.1), Tile(secondId, 0.6)]
+        };
+        state.Save();
+
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(_statePath));
+        Assert.Equal(4, document.RootElement.GetProperty("SchemaVersion").GetInt32());
+        JsonElement source = Assert.Single(document.RootElement.GetProperty("Sources").EnumerateArray());
+        Assert.Equal(group, source.GetProperty("SourceId").GetGuid());
+        Assert.Equal("editor", source.GetProperty("ProcessName").GetString());
+        Assert.Equal(42, source.GetProperty("Identity").GetProperty("Handle").GetInt64());
+        Assert.All(document.RootElement.GetProperty("Slots").EnumerateArray(), slot =>
+        {
+            Assert.False(slot.TryGetProperty("ProcessName", out _));
+            Assert.False(slot.TryGetProperty("Title", out _));
+            Assert.False(slot.TryGetProperty("Identity", out _));
+            Assert.False(slot.TryGetProperty("LastBindingIdentity", out _));
+        });
+        Assert.All(state.Slots, slot => Assert.Same(identity, slot.Identity));
+        AppStateLoadResult loaded = AppState.LoadWithStatus();
+        Assert.False(loaded.Migrated);
+        var slots = loaded.State.Slots;
+        Assert.Equal(2, slots.Count);
+        Assert.All(slots, slot => Assert.Equal(group, slot.CropSourceGroup));
+        Assert.Equal([firstId, secondId], slots.Select(slot => slot.SlotId));
+        Assert.All(slots, slot => Assert.Equal(42, slot.Identity?.Handle));
+        Assert.All(slots, slot => Assert.Equal(42, slot.LastBindingIdentity?.Handle));
+        Assert.Equal(0.1, slots[0].SourceCrop?.X);
+        Assert.Equal(0.6, slots[1].SourceCrop?.X);
+
+        SlotState Tile(Guid id, double x) => new()
+        {
+            SlotId = id,
+            CropSourceGroup = group,
+            SourceCrop = new NormalizedRect { X = x, Width = 0.3, Height = 1 },
+            ProcessName = "editor",
+            Title = "notes",
+            Identity = identity,
+            LastBindingIdentity = identity
+        };
+    }
+
+    [Fact]
+    public void LoadWithStatus_MigratesVersionThreeGroupAndPreservesOriginalBytes()
+    {
+        Guid group = Guid.NewGuid();
+        Guid firstId = Guid.NewGuid();
+        Guid secondId = Guid.NewGuid();
+        Guid ruleId = Guid.NewGuid();
+        string original = $$"""
+            {"SchemaVersion":3,"Slots":[
+              {"SlotId":"{{firstId}}","RuleId":"{{ruleId}}","IsPinned":true,"CropSourceGroup":"{{group}}","SourceCrop":{"X":0.1,"Y":0,"Width":0.3,"Height":1},"ProcessName":"editor","Title":"notes","Identity":{"Handle":42} },
+              {"SlotId":"{{secondId}}","CropSourceGroup":"{{group}}","SourceCrop":{"X":0.6,"Y":0,"Width":0.3,"Height":1},"ProcessName":"editor","Title":"notes","Identity":{"Handle":42} }
+            ],"SpecificWindowRules":[{"RuleId":"{{ruleId}}","ProcessName":"editor","TitleAnchor":"chosen rule anchor"}],"AutoAddApps":[]}
+            """;
+        WriteState(original);
+        byte[] bytes = File.ReadAllBytes(_statePath);
+        AppStateLoadResult load = AppState.LoadWithStatus();
+
+        Assert.True(load.CanSave);
+        Assert.True(load.Migrated);
+        Assert.Equal(AppStateSaveStatus.Saved, load.State.SaveWithStatus());
+        Assert.Equal(bytes, File.ReadAllBytes(_statePath + ".pre-v4.bak"));
+        AppStateLoadResult restored = AppState.LoadWithStatus();
+        Assert.False(restored.Migrated);
+        Assert.Equal([firstId, secondId], restored.State.Slots.Select(slot => slot.SlotId));
+        Assert.Equal(ruleId, restored.State.Slots[0].RuleId);
+        Assert.Equal("chosen rule anchor", Assert.Single(restored.State.SpecificWindowRules).TitleAnchor);
+        Assert.Equal(0.1, restored.State.Slots[0].SourceCrop?.X);
+        Assert.Equal(0.6, restored.State.Slots[1].SourceCrop?.X);
+        Assert.All(restored.State.Slots, slot => Assert.Equal(42, slot.Identity?.Handle));
+    }
+
+    [Fact]
+    public void SaveWithStatus_InconsistentGroupRequiresExplicitSynchronization()
+    {
+        Guid group = Guid.NewGuid();
+        AppState state = LoadMissingState();
+        SlotState first = new() { SlotId = Guid.NewGuid(), CropSourceGroup = group, Title = "first" };
+        SlotState second = new() { SlotId = Guid.NewGuid(), CropSourceGroup = group, Title = "second" };
+        state.Slots = [first, second];
+        Assert.Equal(AppStateSaveStatus.Failed, state.SaveWithStatus());
+        Assert.False(File.Exists(_statePath));
+        AppState.SynchronizeCropSourceAnchor(second, state.Slots);
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        Assert.All(AppState.Load().Slots, slot => Assert.Equal("second", slot.Title));
+    }
+
+    [Fact]
+    public void SynchronizeCropSource_UpdatesBindingEvidenceWithoutChangingAnchorsOrRules()
+    {
+        Guid group = Guid.NewGuid();
+        Guid ruleId = Guid.NewGuid();
+        WindowIdentity chosen = new() { ExecutablePath = @"C:\chosen.exe", Handle = 1 };
+        WindowIdentity live = new() { ExecutablePath = @"C:\chosen.exe", Handle = 2 };
+        SlotState first = new()
+        {
+            SlotId = Guid.NewGuid(), CropSourceGroup = group, RuleId = ruleId, IsPinned = true,
+            ProcessName = "editor", Title = "chosen", Identity = chosen, LastBindingIdentity = live
+        };
+        SlotState second = new()
+        {
+            SlotId = Guid.NewGuid(), CropSourceGroup = group,
+            ProcessName = "editor", Title = "chosen", Identity = chosen, LastBindingIdentity = chosen
+        };
+        AppState state = LoadMissingState();
+        state.Slots = [first, second];
+        state.SpecificWindowRules = [new() { RuleId = ruleId, ProcessName = "editor", TitleAnchor = "rule chosen", Identity = chosen }];
+
+        AppState.SynchronizeCropSource(first, state.Slots);
+        Assert.Equal("chosen", second.Title);
+        Assert.Same(chosen, second.Identity);
+        Assert.Same(live, second.LastBindingIdentity);
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        AppState restored = AppState.Load();
+        Assert.All(restored.Slots, slot =>
+        {
+            Assert.Equal("chosen", slot.Title);
+            Assert.Equal(1, slot.Identity?.Handle);
+            Assert.Equal(2, slot.LastBindingIdentity?.Handle);
+        });
+        Assert.Equal("rule chosen", Assert.Single(restored.SpecificWindowRules).TitleAnchor);
+    }
+
+    [Fact]
+    public void SaveWithStatus_DetachedTileKeepsItsOwnSourceAndCrop()
+    {
+        Guid group = Guid.NewGuid();
+        AppState state = LoadMissingState();
+        state.Slots =
+        [
+            new() { SlotId = Guid.NewGuid(), CropSourceGroup = group, Title = "shared", SourceCrop = new() { X = 0.1, Width = 0.3, Height = 1 } },
+            new() { SlotId = Guid.NewGuid(), CropSourceGroup = group, Title = "shared", SourceCrop = new() { X = 0.6, Width = 0.3, Height = 1 } }
+        ];
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        state.Slots[1].CropSourceGroup = null;
+        state.Slots[1].Title = "detached";
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+
+        AppState restored = AppState.Load();
+        Assert.Equal(group, restored.Slots[0].CropSourceGroup);
+        Assert.Null(restored.Slots[1].CropSourceGroup);
+        Assert.Equal("shared", restored.Slots[0].Title);
+        Assert.Equal("detached", restored.Slots[1].Title);
+        Assert.Equal(0.1, restored.Slots[0].SourceCrop?.X);
+        Assert.Equal(0.6, restored.Slots[1].SourceCrop?.X);
+    }
+
+    [Fact]
+    public void SaveWithStatus_VersionThreeBackupCollisionPreservesBothCopies()
+    {
+        const string original = """{"SchemaVersion":3,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        File.WriteAllText(_statePath + ".pre-v4.bak", "existing");
+        AppState state = AppState.LoadWithStatus().State;
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(original)));
+        Assert.Equal("existing", File.ReadAllText(_statePath + ".pre-v4.bak"));
+        Assert.Equal(original, File.ReadAllText(_statePath + $".pre-v4.{hash}.bak"));
+    }
+
+    [Fact]
+    public void LoadWithStatus_MigratesAmbiguousVersionThreeSourcesAsWaiting()
+    {
+        Guid group = Guid.NewGuid();
+        string original = $$"""
+            {"SchemaVersion":3,"Slots":[
+              {"SlotId":"{{Guid.NewGuid()}}","CropSourceGroup":"{{group}}","Title":"first"},
+              {"SlotId":"{{Guid.NewGuid()}}","CropSourceGroup":"{{group}}","Title":"second"}
+            ],"SpecificWindowRules":[],"AutoAddApps":[]}
+            """;
+        WriteState(original);
+        AppStateLoadResult load = AppState.LoadWithStatus();
+        Assert.True(load.CanSave);
+        Assert.True(load.Migrated);
+        Assert.Equal(2, load.State.Slots.Count);
+        Assert.All(load.State.Slots, slot => Assert.True(slot.RequireSourceChoice));
+        Assert.Equal(AppStateSaveStatus.Saved, load.State.SaveWithStatus());
+        Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v4.bak"));
+        Assert.All(AppState.Load().Slots, slot => Assert.True(slot.RequireSourceChoice));
+    }
+
+    [Fact]
+    public void LoadWithStatus_MigratesDifferentBindingEvidenceWithoutGuessing()
+    {
+        Guid group = Guid.NewGuid();
+        string original = $$"""
+            {"SchemaVersion":3,"Slots":[
+              {"SlotId":"{{Guid.NewGuid()}}","CropSourceGroup":"{{group}}","Title":"chosen","LastBindingIdentity":{"Handle":1} },
+              {"SlotId":"{{Guid.NewGuid()}}","CropSourceGroup":"{{group}}","Title":"chosen","LastBindingIdentity":{"Handle":2} }
+            ],"SpecificWindowRules":[],"AutoAddApps":[]}
+            """;
+        WriteState(original);
+        AppStateLoadResult load = AppState.LoadWithStatus();
+        Assert.Equal(AppStateLoadStatus.Loaded, load.Status);
+        Assert.True(load.CanSave);
+        Assert.All(load.State.Slots, slot => Assert.True(slot.RequireSourceChoice));
+        Assert.Equal(AppStateSaveStatus.Saved, load.State.SaveWithStatus());
+        Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v4.bak"));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("conflicting")]
+    [InlineData("orphan")]
+    [InlineData("incomplete")]
+    [InlineData("duplicate-field")]
+    public void LoadWithStatus_RejectsMalformedSharedSources(string kind)
+    {
+        Guid group = Guid.NewGuid();
+        string source = $$"""{"SourceId":"{{group}}","ProcessName":"editor","Title":"notes","Identity":null,"LastBindingIdentity":null}""";
+        string sources = kind switch
+        {
+            "missing" => "",
+            "duplicate" => source + "," + source,
+            "incomplete" => $$"""{"SourceId":"{{group}}","ProcessName":"editor"}""",
+            "duplicate-field" => $$"""{"SourceId":"{{group}}","ProcessName":"editor","Title":"a","Title":"b","Identity":null,"LastBindingIdentity":null}""",
+            _ => source
+        };
+        string reference = kind == "orphan" ? "" : $",\"CropSourceGroup\":\"{group}\"";
+        string conflicting = kind == "conflicting" ? ",\"Title\":\"other\"" : "";
+        string original = $$"""
+            {"SchemaVersion":4,"Slots":[{"SlotId":"{{Guid.NewGuid()}}"{{reference}}{{conflicting}}}],
+             "Sources":[{{sources}}],"SpecificWindowRules":[],"AutoAddApps":[]}
+            """;
+        WriteState(original);
+        AppStateLoadResult load = AppState.LoadWithStatus();
+        Assert.False(load.CanSave);
+        Assert.Equal(AppStateSaveStatus.Failed, load.State.SaveWithStatus());
+        Assert.Equal(original, File.ReadAllText(_statePath));
     }
 
     [Fact]
@@ -258,7 +529,8 @@ public sealed class AppStateTests : IDisposable
         Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v2.bak"));
         AppStateLoadResult saved = AppState.LoadWithStatus();
         Assert.False(saved.Migrated);
-        Assert.Equal(2, saved.State.SchemaVersion);
+        Assert.Equal(4, saved.State.SchemaVersion);
+        Assert.False(File.Exists(_statePath + ".pre-v3.bak"));
         Assert.Equal(["manual one", "pinned two", "manual three"], saved.State.Slots.Select(slot => slot.Title));
     }
 
@@ -311,6 +583,10 @@ public sealed class AppStateTests : IDisposable
     [Theory]
     [InlineData("{")]
     [InlineData("{\"SchemaVersion\":99,\"Slots\":[],\"AutoAddApps\":[],\"SpecificWindowRules\":[]}")]
+    [InlineData("{\"SchemaVersion\":1}")]
+    [InlineData("{\"SchemaVersion\":\"2\"}")]
+    [InlineData("{\"SchemaVersion\":null}")]
+    [InlineData("{\"SchemaVersion\":2.5}")]
     public void LoadWithStatus_FailedInputCannotBeOverwritten(string original)
     {
         WriteState(original);
@@ -334,6 +610,198 @@ public sealed class AppStateTests : IDisposable
 
         WriteState($"{{\"SchemaVersion\":2,\"Slots\":[{{\"SlotId\":\"{slotId}\"}},{{\"SlotId\":\"{slotId}\"}}],\"SpecificWindowRules\":[],\"AutoAddApps\":[]}}");
         Assert.Equal(AppStateLoadStatus.Failed, AppState.LoadWithStatus().Status);
+        Assert.Equal(AppStateSaveStatus.Failed, AppState.LoadWithStatus().State.SaveWithStatus());
+    }
+
+    [Fact]
+    public void LoadWithStatus_RejectsVersionThreeBrokenReferences()
+    {
+        Guid slotId = Guid.NewGuid();
+        Guid missingRuleId = Guid.NewGuid();
+        string original = $"{{\"SchemaVersion\":3,\"Slots\":[{{\"SlotId\":\"{slotId}\",\"RuleId\":\"{missingRuleId}\",\"IsPinned\":true}}],\"SpecificWindowRules\":[],\"AutoAddApps\":[]}}";
+        WriteState(original);
+
+        AppStateLoadResult result = AppState.LoadWithStatus();
+
+        Assert.Equal(AppStateLoadStatus.Failed, result.Status);
+        Assert.Equal(AppStateSaveStatus.Failed, result.State.SaveWithStatus());
+        Assert.Equal(original, File.ReadAllText(_statePath));
+    }
+
+    [Fact]
+    public void LoadWithStatus_RejectsOversizedCropGroupWithoutOverwritingState()
+    {
+        Guid group = Guid.NewGuid();
+        var originalState = new AppState
+        {
+            Slots = Enumerable.Range(0, SlotState.MaxTilesPerCropSource + 1)
+                .Select(_ => new SlotState { SlotId = Guid.NewGuid(), CropSourceGroup = group }).ToList()
+        };
+        string original = JsonSerializer.Serialize(originalState);
+        WriteState(original);
+
+        AppStateLoadResult result = AppState.LoadWithStatus();
+
+        Assert.Equal(AppStateLoadStatus.Failed, result.Status);
+        Assert.False(result.CanSave);
+        Assert.Equal(AppStateSaveStatus.Failed, result.State.SaveWithStatus());
+        Assert.False(originalState.TrySaveRecoveryCopy(Path.Combine(_tempDirectory, "recovery.json")));
+        Assert.Equal(original, File.ReadAllText(_statePath));
+    }
+
+    [Fact]
+    public void LoadWithStatus_MigratesVersionTwoAndBacksUpOriginalBytes()
+    {
+        Guid slotId = Guid.NewGuid();
+        Guid ruleId = Guid.NewGuid();
+        string original = $$"""
+            {"SchemaVersion":2,"Slots":[{"SlotId":"{{slotId}}","RuleId":"{{ruleId}}","IsPinned":true,"Title":"議事録"}],
+             "SpecificWindowRules":[{"RuleId":"{{ruleId}}","TitleAnchor":"議事録"}],"AutoAddApps":["editor"]}
+            """;
+        Directory.CreateDirectory(_tempDirectory);
+        File.WriteAllText(_statePath, original, System.Text.Encoding.Unicode);
+        byte[] bytes = File.ReadAllBytes(_statePath);
+
+        AppStateLoadResult result = AppState.LoadWithStatus();
+
+        Assert.True(result.CanSave);
+        Assert.True(result.Migrated);
+        Assert.True(result.State.NeedsMigrationBackup);
+        Assert.Equal(4, result.State.SchemaVersion);
+        Assert.Equal(slotId, Assert.Single(result.State.Slots).SlotId);
+        Assert.Equal(ruleId, Assert.Single(result.State.SpecificWindowRules).RuleId);
+        Assert.Null(result.State.Slots[0].SourceCrop);
+        Assert.False(File.Exists(_statePath + ".pre-v3.bak"));
+        Assert.Equal(AppStateSaveStatus.Saved, result.State.SaveWithStatus());
+        Assert.Equal(bytes, File.ReadAllBytes(_statePath + ".pre-v3.bak"));
+        Assert.False(File.Exists(_statePath + ".pre-v2.bak"));
+        AppStateLoadResult saved = AppState.LoadWithStatus();
+        Assert.False(saved.Migrated);
+        Assert.False(saved.State.NeedsMigrationBackup);
+        Assert.Equal(4, saved.State.SchemaVersion);
+        Assert.Equal("議事録", Assert.Single(saved.State.Slots).Title);
+        Assert.Equal(["editor"], saved.State.AutoAddApps);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SaveWithStatus_VersionTwoBackupCollisionPreservesBothCopies(bool identical)
+    {
+        const string original = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        string backupPath = _statePath + ".pre-v3.bak";
+        File.WriteAllText(backupPath, identical ? original : "owner backup");
+        AppState state = AppState.LoadWithStatus().State;
+
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        if (!identical)
+        {
+            Assert.Equal("owner backup", File.ReadAllText(backupPath));
+            string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(original)));
+            Assert.Equal(original, File.ReadAllText(_statePath + $".pre-v3.{hash}.bak"));
+        }
+        else
+            Assert.Equal(original, File.ReadAllText(backupPath));
+        Assert.Equal(4, AppState.Load().SchemaVersion);
+    }
+
+    [Fact]
+    public void SaveWithStatus_SecondMigrationPreservesBothVersionTwoRevisions()
+    {
+        const string first = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        const string second = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":["editor"]}""";
+        WriteState(first);
+        Assert.Equal(AppStateSaveStatus.Saved, AppState.LoadWithStatus().State.SaveWithStatus());
+
+        WriteState(second);
+        Assert.Equal(AppStateSaveStatus.Saved, AppState.LoadWithStatus().State.SaveWithStatus());
+
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(second)));
+        Assert.Equal(first, File.ReadAllText(_statePath + ".pre-v3.bak"));
+        Assert.Equal(second, File.ReadAllText(_statePath + $".pre-v3.{hash}.bak"));
+        Assert.Equal(["editor"], AppState.Load().AutoAddApps);
+    }
+
+    [Fact]
+    public void SaveWithStatus_ConflictingHashedBackupDoesNotOverwriteAnyFile()
+    {
+        const string original = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        File.WriteAllText(_statePath + ".pre-v3.bak", "first backup");
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(original)));
+        string hashedPath = _statePath + $".pre-v3.{hash}.bak";
+        File.WriteAllText(hashedPath, "different contents");
+
+        AppState state = AppState.LoadWithStatus().State;
+        Assert.Equal(AppStateSaveStatus.Failed, state.SaveWithStatus());
+        Assert.Equal(original, File.ReadAllText(_statePath));
+        Assert.Equal("first backup", File.ReadAllText(_statePath + ".pre-v3.bak"));
+        Assert.Equal("different contents", File.ReadAllText(hashedPath));
+    }
+
+    [Fact]
+    public async Task SaveWithStatus_ConcurrentVersionTwoMigrationsKeepOriginalBackup()
+    {
+        const string original = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        AppState first = AppState.LoadWithStatus().State;
+        AppState second = AppState.LoadWithStatus().State;
+        first.LeftPanelWidth = 240;
+        second.LeftPanelWidth = 360;
+        using var ready = new Barrier(2);
+
+        AppStateSaveStatus SaveTogether(AppState state)
+        {
+            Assert.True(ready.SignalAndWait(TimeSpan.FromSeconds(8)));
+            return state.SaveWithStatus();
+        }
+
+        AppStateSaveStatus[] results = await Task.WhenAll(
+            Task.Run(() => SaveTogether(first)), Task.Run(() => SaveTogether(second)));
+
+        Assert.Single(results, status => status == AppStateSaveStatus.Saved);
+        Assert.Single(results, status => status == AppStateSaveStatus.SourceChanged);
+        Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v3.bak"));
+        Assert.Equal(results[0] == AppStateSaveStatus.Saved ? 240 : 360, AppState.Load().LeftPanelWidth);
+    }
+
+    [Fact]
+    public void SaveWithStatus_VersionTwoSourceChangeAllowsRecoveryCopy()
+    {
+        const string original = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        AppState state = AppState.LoadWithStatus().State;
+        state.AutoAddApps.Add("editor");
+        const string changed = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":["other"]}""";
+        WriteState(changed);
+
+        Assert.Equal(AppStateSaveStatus.SourceChanged, state.SaveWithStatus());
+        Assert.Equal(changed, File.ReadAllText(_statePath));
+        Assert.False(File.Exists(_statePath + ".pre-v3.bak"));
+        string recoveryPath = Path.Combine(_tempDirectory, "recovery.json");
+        Assert.True(state.TrySaveRecoveryCopy(recoveryPath));
+        using JsonDocument recovery = JsonDocument.Parse(File.ReadAllText(recoveryPath));
+        Assert.Equal(4, recovery.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal("editor", recovery.RootElement.GetProperty("AutoAddApps")[0].GetString());
+        Assert.True(state.NeedsMigrationBackup);
+    }
+
+    [Fact]
+    public void Save_UsesVersionTwoMigrationBackupWithoutReplacingLegacyBackup()
+    {
+        const string original = """{"SchemaVersion":2,"Slots":[],"SpecificWindowRules":[],"AutoAddApps":[]}""";
+        WriteState(original);
+        File.WriteAllText(_statePath + ".pre-v2.bak", "legacy backup");
+
+        new AppState { AutoAddApps = ["editor"] }.Save();
+
+        Assert.Equal("legacy backup", File.ReadAllText(_statePath + ".pre-v2.bak"));
+        Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v3.bak"));
+        AppStateLoadResult loaded = AppState.LoadWithStatus();
+        Assert.False(loaded.Migrated);
+        Assert.Equal(4, loaded.State.SchemaVersion);
+        Assert.Equal(["editor"], loaded.State.AutoAddApps);
     }
 
     [Fact]
@@ -359,7 +827,7 @@ public sealed class AppStateTests : IDisposable
 
         Assert.Equal(AppStateSaveStatus.Saved, loaded.State.SaveWithStatus());
         Assert.Equal(original, File.ReadAllText(_statePath + ".pre-v2.bak"));
-        Assert.Equal(2, AppState.LoadWithStatus().State.SchemaVersion);
+        Assert.Equal(4, AppState.LoadWithStatus().State.SchemaVersion);
     }
 
     [Fact]

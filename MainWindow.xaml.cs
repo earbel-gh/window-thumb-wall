@@ -42,7 +42,10 @@ public partial class MainWindow : Window
     private bool _isFullScreen;
     private bool _isLeftPanelCollapsed;
     private WindowChoice? _windowChoice;
-    private sealed record WindowChoice(Guid SlotId);
+    private sealed record WindowChoice(Guid SlotId)
+    {
+        internal bool ChangeOnlyThisTile { get; init; }
+    }
     private readonly WindowSlotRules _slotRules = new();
     private readonly HashSet<ThumbnailSlot> _pinsNeedingChoice = [];
     private sealed record SpecificWindowRow(Guid RuleId, Guid? SlotId, string Label);
@@ -179,6 +182,7 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        CancelCropSelection();
         DisposeNotificationListener();
         _timer.Stop();
         _stateSaveTimer.Stop();
@@ -362,13 +366,13 @@ public partial class MainWindow : Window
         {
             SlotState intent = intents[i];
             WindowInfo? match = matches.GetValueOrDefault(i) ?? legacy.GetValueOrDefault(i);
-            if (intent.IsAutomatic && match == null)
+            if (IsTransientAutomatic(intent) && match == null)
                 continue;
 
             int idx = AddSlot(intent.SlotId);
             if (match == null || !AssignSlot(idx, match, intent))
             {
-                if (intent.IsAutomatic)
+                if (IsTransientAutomatic(intent))
                     RemoveSlot(idx);
                 else
                     SetUnresolvedSlot(idx, intent, needsChoice.Contains(i) || intent.Identity == null);
@@ -388,6 +392,10 @@ public partial class MainWindow : Window
     {
         switch (e.Key)
         {
+            case Key.Escape when CropSelectionActive:
+                CancelCropSelection();
+                e.Handled = true;
+                break;
             case Key.Escape when _windowChoice != null:
                 EndWindowChoice();
                 e.Handled = true;
@@ -561,7 +569,10 @@ public partial class MainWindow : Window
         if (!ManualSlotPlanner.CanRemove(idx, _slots.Count)) return;
 
         IntPtr sourceHwnd = _slots[idx].SourceHwnd;
-        ClearWindowAttentionState(sourceHwnd);
+        Guid? sourceGroup = _slots[idx].Intent?.CropSourceGroup;
+        Guid? removedRule = _slots[idx].Intent?.RuleId;
+        if (_slots.Count(slot => slot.SourceHwnd == sourceHwnd) == 1)
+            ClearWindowAttentionState(sourceHwnd);
         _pinsNeedingChoice.Remove(_slots[idx]);
         if (_windowChoice?.SlotId == _slots[idx].SlotId)
             EndWindowChoice();
@@ -578,6 +589,7 @@ public partial class MainWindow : Window
         _cellHitLayers.RemoveAt(idx);
         _cellHosts.RemoveAt(idx);
         _slots.RemoveAt(idx);
+        DissolveSingletonCropGroup(sourceGroup, removedRule);
         RefreshSpecificWindowsList();
         _slotAttentionVisualStates.RemoveAt(idx);
         SyncActiveSourceWindow(forceRefresh: true);
@@ -667,6 +679,9 @@ public partial class MainWindow : Window
             AutoAddWindowsForRegisteredApps();
         }
         RecoverMissingThumbnailRegistrations();
+        foreach (ThumbnailSlot slot in _slots)
+            if (slot.NeedsCropMaintenance)
+                slot.UpdateThumbnail();
         SyncActiveSourceWindow();
         CheckFlashState();
     }
@@ -774,7 +789,7 @@ public partial class MainWindow : Window
             intent.ProcessName = info.ProcessName;
             intent.Title = info.Title;
             intent.Identity = info.Identity;
-            _slotRules.SetRule(intent);
+            _slotRules.ApplySourceChoice(intent, CropSourceIntents(), pin: true);
             RequestStateSave();
         }
         else if (!AddWindowToMonitor(info, isPinned: true))
@@ -799,20 +814,33 @@ public partial class MainWindow : Window
             return false;
 
         int existingIndex = FindSlotIndexBySourceHwnd(info.Handle);
-        if ((previous.RuleId != null && _autoAddAppSet.Contains(info.ProcessName)) ||
-            (existingIndex >= 0 && existingIndex != slotIndex && _slots[existingIndex].Intent?.IsAutomatic != true))
+        bool matchingCropSibling = existingIndex >= 0 && previous.CropSourceGroup is Guid group &&
+            _slots[existingIndex].Intent?.CropSourceGroup == group;
+        if (!choice.ChangeOnlyThisTile && previous.CropSourceGroup is Guid sharedGroup &&
+            _slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
+                slot.Intent?.CropSourceGroup == sharedGroup && slot.SourceHwnd != info.Handle))
+            return false;
+        if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling &&
+            _slots[existingIndex].Intent is { } existing && !IsTransientAutomatic(existing))
             return false;
 
         SlotState replacement = WindowSlotRules.CreateIntent(choice.SlotId, info.ProcessName, info.Title,
             info.Identity!, isAutomatic: false, ruleId: previous.RuleId);
-        if (!AssignSlot(slotIndex, info, replacement))
+        replacement.SourceCrop = previous.SourceCrop;
+        if ((!choice.ChangeOnlyThisTile || matchingCropSibling) && previous.CropSourceGroup is Guid sourceGroup &&
+            !_slots.Any(slot => slot != _slots[slotIndex] && slot.IsOccupied &&
+                slot.Intent?.CropSourceGroup == sourceGroup && slot.SourceHwnd != info.Handle))
+            replacement.CropSourceGroup = previous.CropSourceGroup;
+        if (WindowSlotRules.ConflictsWithAppRule(replacement, CropSourceIntents(), _autoAddAppSet) ||
+            !AssignSlot(slotIndex, info, replacement))
             return false;
 
-        if (replacement.RuleId != null)
-            _slotRules.SetRule(replacement);
+        if (previous.CropSourceGroup != replacement.CropSourceGroup)
+            DissolveSingletonCropGroup(previous.CropSourceGroup);
+        _slotRules.ApplySourceChoice(replacement, CropSourceIntents());
 
         EndWindowChoice();
-        if (existingIndex >= 0 && existingIndex != slotIndex)
+        if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling)
         {
             RemoveSlot(existingIndex);
             RequestThumbnailRegistrationRefresh(info.Handle, bypassCooldown: true);
@@ -917,8 +945,12 @@ public partial class MainWindow : Window
 
     private void RetrySpecificWindowRules()
     {
+        Guid? choosingGroup = _windowChoice is { } choice
+            ? _slots.FirstOrDefault(slot => slot.SlotId == choice.SlotId)?.Intent?.CropSourceGroup
+            : null;
         var pending = _slots.Select((slot, index) => (Slot: slot, State: slot.UnresolvedState, Index: index))
-            .Where(item => item.State != null && item.Slot.SlotId != _windowChoice?.SlotId)
+            .Where(item => item.State != null && item.Slot.SlotId != _windowChoice?.SlotId &&
+                (choosingGroup == null || item.State.CropSourceGroup != choosingGroup))
             .Select(item => (State: item.State!, item.Index)).ToArray();
         if (pending.Length == 0)
             return;
@@ -934,10 +966,15 @@ public partial class MainWindow : Window
         for (int i = 0; i < pending.Length; i++)
         {
             int index = pending[i].Index;
-            WindowInfo? match = matches.GetValueOrDefault(i) ?? legacy.GetValueOrDefault(i);
+            bool groupHasBinding = HasBoundCropSource(states[i]);
+            WindowInfo? match = states[i].RequireSourceChoice
+                ? null
+                : groupHasBinding
+                ? FindBoundCropSource(states[i])
+                : matches.GetValueOrDefault(i) ?? legacy.GetValueOrDefault(i);
             if (match != null)
             {
-                if (FindSlotIndexBySourceHwnd(match.Handle) < 0 && TryResolveSlot(index, match))
+                if (CanBindCropSource(states[i], match.Handle) && TryResolveSlot(index, match))
                     continue;
                 needsChoice.Add(i);
             }
@@ -957,6 +994,90 @@ public partial class MainWindow : Window
         RefreshSpecificWindowsList();
         RequestStateSave();
         return true;
+    }
+
+    private static bool IsTransientAutomatic(SlotState intent) =>
+        intent.IsAutomatic && intent.SourceCrop == null && intent.CropSourceGroup == null && !intent.RequireSourceChoice;
+
+    private void DissolveSingletonCropGroup(Guid? group, Guid? removedRule = null)
+    {
+        if (group == null)
+            return;
+        SlotState[] members = _slots.Select(slot => slot.Intent)
+            .OfType<SlotState>()
+            .Where(intent => intent.CropSourceGroup == group)
+            .Take(2)
+            .ToArray();
+        if (members.Length != 1)
+            return;
+
+        SlotState survivor = members[0];
+        survivor.CropSourceGroup = null;
+        // The registration survives removal. Keep it attached to its remaining
+        // tile so startup won't create a competing placeholder for that source.
+        if (removedRule != null && survivor.RuleId == null)
+        {
+            survivor.RuleId = removedRule;
+            survivor.IsPinned = true;
+            survivor.IsAutomatic = false;
+        }
+    }
+
+    private bool CanBindCropSource(SlotState intent, IntPtr handle) =>
+        _slots.Where(slot => slot.IsOccupied).All(slot =>
+        {
+            bool sameGroup = intent.CropSourceGroup != null &&
+                slot.Intent?.CropSourceGroup == intent.CropSourceGroup;
+            return sameGroup ? slot.SourceHwnd == handle : slot.SourceHwnd != handle;
+        });
+
+    private bool HasBoundCropSource(SlotState intent) =>
+        intent.CropSourceGroup is Guid group &&
+        _slots.Any(slot => slot.IsOccupied && slot.Intent?.CropSourceGroup == group);
+
+    private WindowInfo? FindBoundCropSource(SlotState intent)
+    {
+        if (intent.CropSourceGroup is not Guid group)
+            return null;
+        var bound = _slots.FirstOrDefault(slot => slot.IsOccupied && slot.Intent?.CropSourceGroup == group);
+        return bound?.Binding is ThumbnailBinding binding
+            ? _windowCache.Where(info => info.Handle == binding.Handle && info.ObservedLifetime == binding.Lifetime)
+                .Select(CaptureCurrentWindow).FirstOrDefault(info => info != null)
+            : null;
+    }
+
+    private void AddSecondCropTile(Guid sourceSlotId)
+    {
+        int sourceIndex = FindSlotIndex(sourceSlotId);
+        if (sourceIndex < 0 || _slots[sourceIndex].Intent is not SlotState source ||
+            _slots[sourceIndex].Binding is not ThumbnailBinding binding ||
+            source.CropSourceGroup is Guid existing &&
+                _slots.Count(slot => slot.Intent?.CropSourceGroup == existing) >= SlotState.MaxTilesPerCropSource)
+            return;
+
+        var info = CaptureCurrentWindow(new WindowInfo
+        {
+            Handle = binding.Handle, ObservedLifetime = binding.Lifetime,
+            Title = _slots[sourceIndex].SourceTitle, ProcessName = source.ProcessName,
+            Identity = _slots[sourceIndex].Identity
+        });
+        if (info?.Identity is not WindowIdentity identity)
+        {
+            ShowCropUnavailable();
+            return;
+        }
+
+        int index = AddSlot();
+        var second = WindowSlotRules.CreateIntent(_slots[index].SlotId, info.ProcessName, info.Title, identity, false);
+        second.CropSourceGroup = source.CropSourceGroup ?? Guid.NewGuid();
+        if (!AssignSlot(index, info, second))
+        {
+            RemoveSlot(index);
+            ShowCropUnavailable();
+            return;
+        }
+        AppState.LinkCropTiles(source, second, identity);
+        RequestStateSave();
     }
 
     private void UpdateWaitingStatus(int index, bool needsChoice)
@@ -1008,7 +1129,9 @@ public partial class MainWindow : Window
         if (row.SlotId is Guid slotId)
         {
             var chooseItem = new MenuItem { Header = LocalizedText.Get("menu.chooseWindow") };
-            chooseItem.Click += (_, _) => BeginWindowChoice(slotId);
+            chooseItem.Click += (_, _) => BeginTileWindowChoice(slotId,
+                changeOnlyThisTile: _slots.FirstOrDefault(slot => slot.SlotId == slotId) is
+                    { IsOccupied: true, Intent.CropSourceGroup: not null });
             menu.Items.Add(chooseItem);
         }
         else
@@ -1046,17 +1169,24 @@ public partial class MainWindow : Window
         SaveRuleChange();
     }
 
-    private void BeginWindowChoice(Guid slotId)
+    private void BeginWindowChoice(Guid slotId) => BeginTileWindowChoice(slotId, changeOnlyThisTile: false);
+
+    private void BeginTileWindowChoice(Guid slotId, bool changeOnlyThisTile)
     {
         int index = FindSlotIndex(slotId);
         if (index < 0 || _slots[index].Intent == null)
             return;
 
+        CancelCropSelection();
         if (_isFullScreen)
             ToggleFullScreen();
         SetLeftPanelCollapsed(false);
-        _windowChoice = new WindowChoice(slotId);
-        FilterLabel.Text = LocalizedText.Get("label.chooseWindowForSlot");
+        _windowChoice = new WindowChoice(slotId) { ChangeOnlyThisTile = changeOnlyThisTile };
+        FilterLabel.Text = LocalizedText.Get(changeOnlyThisTile
+            ? "label.chooseWindowForTile"
+            : _slots[index].IsUnresolved && _slots[index].Intent?.CropSourceGroup != null
+                ? "label.chooseWindowForSource"
+                : "label.chooseWindowForSlot");
         RuleNotice.Visibility = Visibility.Collapsed;
         FilterBox.Focus();
     }
@@ -1457,10 +1587,13 @@ public partial class MainWindow : Window
 
             IntPtr sourceHwnd = slot.SourceHwnd;
             ClearWindowAttentionState(sourceHwnd);
-            if (slot.Intent is { IsAutomatic: false } intent)
+            if (slot.Intent is { } intent && !IsTransientAutomatic(intent))
             {
                 if (slot.Identity is WindowIdentity identity)
+                {
                     intent.LastBindingIdentity = identity.WithoutHandle();
+                    AppState.SynchronizeCropSource(intent, CropSourceIntents());
+                }
                 SetUnresolvedSlot(i, intent);
                 RequestStateSave();
             }
@@ -1502,10 +1635,12 @@ public partial class MainWindow : Window
 
         IntPtr previousSource = _slots[idx].SourceHwnd;
         var binding = new ThumbnailBinding(info.Handle, lifetime);
-        if (!_slots[idx].Assign(binding, info.Title, info.ProcessName, info.Identity!, intent))
+        if (!_slots[idx].Assign(binding, info.Title, info.ProcessName, info.Identity!, intent, intent.SourceCrop))
             return false;
 
-        if (previousSource != IntPtr.Zero && previousSource != info.Handle)
+        AppState.SynchronizeCropSource(intent, CropSourceIntents());
+        if (previousSource != IntPtr.Zero && previousSource != info.Handle &&
+            !_slots.Any(slot => slot.SourceHwnd == previousSource))
             ClearWindowAttentionState(previousSource);
         _cellLabels[idx].Text = info.Title;
         _cellLabels[idx].Foreground = Brushes.White;
@@ -1517,6 +1652,10 @@ public partial class MainWindow : Window
         QueueNotificationAttentionSync();
         return true;
     }
+
+    private IEnumerable<SlotState> CropSourceIntents() =>
+        _slots.Select(slot => slot.Intent).OfType<SlotState>()
+            .Concat(_pendingRestore?.Slots ?? []);
 
     private void SetUnresolvedSlot(int idx, SlotState saved, bool needsChoice = false)
     {
@@ -1602,13 +1741,13 @@ public partial class MainWindow : Window
         long refreshTicks = Stopwatch.GetTimestamp();
         foreach (ThumbnailBinding pending in pendingWindows)
         {
-            int idx = FindSlotIndexBySourceHwnd(pending.Handle);
-            if (idx < 0 || _slots[idx].Binding != pending || !pending.IsObservedCurrent(_taskbarWindowOrder))
+            if (!pending.IsObservedCurrent(_taskbarWindowOrder))
                 continue;
 
             _lastThumbnailRefreshTicks[pending.Handle] = refreshTicks;
-            if (_slots[idx].RefreshRegistration(pending, _taskbarWindowOrder))
-                refreshedAny = true;
+            foreach (var slot in _slots.Where(slot => slot.Binding == pending))
+                if (slot.RefreshRegistration(pending, _taskbarWindowOrder))
+                    refreshedAny = true;
         }
 
         if (refreshedAny)
@@ -1712,6 +1851,7 @@ public partial class MainWindow : Window
     private void Cell_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not Border { Tag: int idx } || idx >= _slots.Count) return;
+        if (TryHandleCropMouseDown(idx, e)) return;
         _dragSourceSlotId = _slots[idx].SlotId;
         _dragStartPoint = e.GetPosition(this);
         _dragMoved = false;
@@ -1721,6 +1861,7 @@ public partial class MainWindow : Window
 
     private void Cell_PreviewMouseMove(object sender, MouseEventArgs e)
     {
+        if (sender is Border { Tag: int idx } && TryHandleCropMouseMove(idx, e)) return;
         if (_dragSourceSlotId is not Guid slotId || sender is not UIElement element) return;
         if (e.LeftButton != MouseButtonState.Pressed) return;
 
@@ -1749,6 +1890,7 @@ public partial class MainWindow : Window
 
     private void Cell_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (sender is Border { Tag: int idx } && TryHandleCropMouseUp(idx, e)) return;
         if (sender is not Border) return;
         ((UIElement)sender).ReleaseMouseCapture();
 
@@ -1768,12 +1910,43 @@ public partial class MainWindow : Window
     {
         if (sender is not Border { Tag: int idx } || idx >= _slots.Count) return;
 
+        CancelCropSelection();
+        ContextMenu menu = CreateCellMenu(idx);
+        menu.PlacementTarget = (FrameworkElement)sender;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private ContextMenu CreateCellMenu(int idx)
+    {
         Guid slotId = _slots[idx].SlotId;
         var menu = new ContextMenu();
-        if (_slots[idx].Intent != null)
+        PopulateCropMenu(menu, idx);
+        if (_slots[idx].IsOccupied && _slots[idx].Intent is { } source)
         {
-            var chooseWindowItem = new MenuItem { Header = LocalizedText.Get("menu.chooseWindow") };
-            chooseWindowItem.Click += (_, _) => BeginWindowChoice(slotId);
+            var addCrop = new MenuItem
+            {
+                Header = LocalizedText.Get("menu.secondCrop"),
+                IsEnabled = source.CropSourceGroup == null ||
+                    _slots.Count(slot => slot.Intent?.CropSourceGroup == source.CropSourceGroup) < SlotState.MaxTilesPerCropSource
+            };
+            addCrop.Click += (_, _) => AddSecondCropTile(slotId);
+            menu.Items.Add(addCrop);
+        }
+        if (_slots[idx].Intent is SlotState intent)
+        {
+            if (_slots[idx].IsUnresolved && intent.CropSourceGroup != null)
+            {
+                var chooseSource = new MenuItem { Header = LocalizedText.Get("menu.chooseSharedSource") };
+                chooseSource.Click += (_, _) => BeginWindowChoice(slotId);
+                menu.Items.Add(chooseSource);
+            }
+
+            var chooseWindowItem = new MenuItem
+            {
+                Header = LocalizedText.Get(intent.CropSourceGroup != null ? "menu.changeTileWindow" : "menu.chooseWindow")
+            };
+            chooseWindowItem.Click += (_, _) => BeginTileWindowChoice(slotId, changeOnlyThisTile: intent.CropSourceGroup != null);
             menu.Items.Add(chooseWindowItem);
         }
 
@@ -1785,9 +1958,7 @@ public partial class MainWindow : Window
 
         menu.Items.Add(clearItem);
         menu.Items.Add(exitFullScreenItem);
-        menu.PlacementTarget = (FrameworkElement)sender;
-        menu.IsOpen = true;
-        e.Handled = true;
+        return menu;
     }
 
     private void Cell_DragOver(object sender, DragEventArgs e)
@@ -1972,15 +2143,16 @@ public partial class MainWindow : Window
 
     private void OnWindowDestroyed(IntPtr hwnd)
     {
-        int index = FindSlotIndexBySourceHwnd(hwnd);
+        var affected = _slots.Where(slot => slot.SourceHwnd == hwnd).ToArray();
         _taskbarWindowOrder.ObserveDestroyed(hwnd);
         _thumbnailRefreshPendingWindows.Remove(hwnd);
         _lastThumbnailRefreshTicks.Remove(hwnd);
 
-        if (index < 0)
+        if (affected.Length == 0)
             return;
 
-        _slots[index].ReleaseRegistration();
+        foreach (var slot in affected)
+            slot.ReleaseRegistration();
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, ValidateSlots);
     }
 
@@ -1988,7 +2160,7 @@ public partial class MainWindow : Window
     {
         int index = FindSlotIndexBySourceHwnd(hwnd);
         if (index >= 0 && _flashingWindows.Add(hwnd))
-            UpdateSlotAttentionVisual(index);
+            UpdateCropSourceAttention(hwnd);
     }
 
     private void OnWindowActivated(IntPtr hwnd)
@@ -1999,11 +2171,7 @@ public partial class MainWindow : Window
 
         ClearNotificationAttentionGroupsForWindow(hwnd);
         if (_flashingWindows.Remove(hwnd))
-        {
-            int slotIndex = FindSlotIndexBySourceHwnd(hwnd);
-            if (slotIndex >= 0)
-                UpdateSlotAttentionVisual(slotIndex);
-        }
+            UpdateCropSourceAttention(hwnd);
 
         RequestThumbnailRegistrationRefresh(hwnd);
     }
@@ -2019,9 +2187,16 @@ public partial class MainWindow : Window
         if (!_flashingWindows.Remove(fg))
             return;
 
-        int slotIndex = FindSlotIndexBySourceHwnd(fg);
-        if (slotIndex >= 0)
-            UpdateSlotAttentionVisual(slotIndex);
+        UpdateCropSourceAttention(fg);
+    }
+
+    private void UpdateCropSourceAttention(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return;
+        for (int i = 0; i < _slots.Count; i++)
+            if (_slots[i].SourceHwnd == hwnd)
+                UpdateSlotAttentionVisual(i);
     }
 
     private static void StartFlashBorder(Border border, Color color)
@@ -2073,14 +2248,14 @@ public partial class MainWindow : Window
         {
             int previousIndex = FindSlotIndexBySourceHwnd(previousActiveSource);
             if (previousIndex >= 0)
-                UpdateSlotAttentionVisual(previousIndex);
+                UpdateCropSourceAttention(previousActiveSource);
         }
 
         if (nextActiveSource != IntPtr.Zero && nextActiveSource != previousActiveSource)
         {
             int nextIndex = FindSlotIndexBySourceHwnd(nextActiveSource);
             if (nextIndex >= 0)
-                UpdateSlotAttentionVisual(nextIndex);
+                UpdateCropSourceAttention(nextActiveSource);
         }
     }
 
@@ -2105,7 +2280,10 @@ public partial class MainWindow : Window
             return;
 
         if (collapsed)
+        {
+            CancelCropSelection();
             RememberExpandedSidebar();
+        }
 
         _isLeftPanelCollapsed = collapsed;
         ApplySidebarLayout();
@@ -2132,6 +2310,7 @@ public partial class MainWindow : Window
 
     private void ToggleFullScreen()
     {
+        CancelCropSelection();
         if (_isFullScreen)
         {
             WindowStyle = _savedWindowStyle;

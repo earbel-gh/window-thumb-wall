@@ -73,6 +73,12 @@ This mode can show and activate the test window on the current foreground displa
 In an unpackaged run, the saved notification preference remains configurable, but notification attention is unavailable. Settings shows that packaged app identity is required.
 A healthy installed MSIX session uses notification-change events and a 5-second follow-up reconciliation window for near-term toast updates; a 30-second monitor checks permission only. If event subscription fails with RPC HRESULT `0x800706BE` after the initial baseline, the listener enters process-latched snapshot-only recovery. It reads immediately, then every 4 seconds after successful reads; consecutive read failures back off through 4, 8, 16, and 30 seconds. At most one read runs at a time. Recovery does not automatically resubscribe to events, and its snapshots can miss short-lived notifications. Turning the preference off and on starts a fresh baseline but remains snapshot-only until the process exits.
 
+### Shared crop checks
+
+Test both removal orders and restart with a new source process. Remove the registered tile first and verify that the surviving crop reconnects once without a duplicate placeholder. Repeat after reordering and registering the source again.
+
+Restore a version 2 tile without an identity via its application rule, add a second tile, save, then restart the source and wall. Both tiles should reconnect to the same unambiguous source. With two indistinguishable candidates, verify that the wall waits for a choice.
+
 ## Build And Test Split
 Use the supported command split below when working locally.
 
@@ -98,7 +104,9 @@ Automatic windows fill their planned position in the wall while preserving the r
 
 Use **Choose window** on a live or unresolved slot to replace its target. A new DWM registration must succeed before the app replaces the existing display. **Remove wall slot** removes the layout entry. Its specific auto-add rule stays available in the sidebar and can show its slot again. **Remove rule** removes the registration and keeps the slot.
 
-The first schema 2 save preserves the old settings in `state.json.pre-v2.bak`. A failed save appears below the thumbnail wall, including when the sidebar is collapsed. Retry a transient failure there. If another instance saved a newer revision, save a recovery copy before restarting. A temporary file-sharing lock serializes writes to the same settings path across Windows sessions.
+The current settings schema is version 4. On the first save after loading older settings, the app preserves the original bytes before writing the new format: unversioned settings use `state.json.pre-v2.bak`, version 2 uses `state.json.pre-v3.bak`, and version 3 uses `state.json.pre-v4.bak`. Version 2 and 3 backups are named for the next schema after the source version, even when upgrading directly to version 4. For version 2 or 3 settings, a SHA-256-suffixed backup preserves a different original if the usual backup name is already in use. For unversioned settings, a conflicting `pre-v2` backup causes the save to fail without overwriting either file. Older app versions cannot read version 4 settings. If version 3 tiles in a shared crop group have differing source anchors or binding evidence, both remain in the layout and require an explicit shared-source choice rather than an automatic match.
+
+A failed save appears below the thumbnail wall, including when the sidebar is collapsed. Retry a transient failure there. If another instance saved a newer revision, save a recovery copy before restarting. A temporary file-sharing lock serializes writes to the same settings path across Windows sessions.
 
 Automatic addition has one persistent in-memory ordering tracker for the lifetime of the running application. At startup, the application seeds already-open eligible windows from the available Z-order state as a deterministic best-effort approximation. Windows observed through later Shell Hook create notifications are appended in observed creation order; destroy notifications remove them, so a reused numeric HWND receives a new position.
 
