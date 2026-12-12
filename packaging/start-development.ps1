@@ -3,6 +3,7 @@ param(
     [string]$ExecutablePath = '',
     [string]$StateSeedPath = '',
     [string]$DisplayDevice = '\\.\DISPLAY3',
+    [switch]$SingleMonitor,
     [switch]$Preflight
 )
 
@@ -18,8 +19,16 @@ if ($null -eq ($nativeTypeName -as [type])) {
     Add-Type -Path $nativeSource
 }
 
-$display = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveDisplay($DisplayDevice)
-[WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable($display)
+if ($SingleMonitor -and $PSBoundParameters.ContainsKey('DisplayDevice')) {
+    throw 'SingleMonitor and DisplayDevice cannot be combined.'
+}
+$display = if ($SingleMonitor) {
+    [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveSingleDisplay()
+} else {
+    [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::ResolveDisplay($DisplayDevice)
+}
+$foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
+    $display, [bool]$SingleMonitor)
 
 if ($Preflight) {
     [pscustomobject]@{
@@ -29,7 +38,8 @@ if ($Preflight) {
         WorkArea = [pscustomobject]@{ Left = $display.WorkLeft; Top = $display.WorkTop; Right = $display.WorkRight; Bottom = $display.WorkBottom }
         SystemDpi = $display.SystemDpi
         TargetDpi = if ($display.TargetDpi -gt 0) { $display.TargetDpi } else { $null }
-        ForegroundTargetInUse = $false
+        ForegroundTargetInUse = $foregroundTargetInUse
+        Mode = if ($SingleMonitor) { 'SingleMonitor' } else { 'DedicatedDisplay' }
     }
     return
 }
@@ -57,7 +67,6 @@ if (![string]::IsNullOrWhiteSpace($StateSeedPath)) {
 }
 
 $profilePath = Join-Path ([IO.Path]::GetTempPath()) ('WindowThumbWall-development\' + [Guid]::NewGuid().ToString('N'))
-[IO.Directory]::CreateDirectory($profilePath) | Out-Null
 $statePath = Join-Path $profilePath 'state.json'
 if ($null -ne $resolvedSeedPath) {
     $state = Get-Content -LiteralPath $resolvedSeedPath -Raw | ConvertFrom-Json -AsHashtable
@@ -83,23 +92,40 @@ if ($geometry.Width -le 0 -or $geometry.Height -le 0) {
 $state['Geometry'] = $geometry
 $state['IsFullScreen'] = $false
 $stateJson = ConvertTo-Json -InputObject $state -Depth 100
-[IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
-
-# Re-read the exact GDI target and foreground ownership immediately before launch.
-[WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable($display)
 $childEnvironment = @{
     WINDOWTHUMBWALL_STATE_PATH = $statePath
-    WINDOWTHUMBWALL_DEVELOPMENT_NO_ACTIVATE = '1'
+    WINDOWTHUMBWALL_DEVELOPMENT_NO_ACTIVATE = if ($SingleMonitor) { '0' } else { '1' }
 }
 $previousEnvironment = @{}
 foreach ($name in $childEnvironment.Keys) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
+[IO.Directory]::CreateDirectory($profilePath) | Out-Null
+$launchAttempted = $false
 try {
-    foreach ($name in $childEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
+    try {
+        [IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
+        foreach ($name in $childEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
+        }
+        $foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
+            $display, [bool]$SingleMonitor)
+        $launchAttempted = $true
+        $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath, [bool]$SingleMonitor)
     }
-    $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath)
+    catch {
+        # A handle lookup can fail after CreateProcessW succeeded. Keep that child's state.
+        if ($launchAttempted -and
+            $_.Exception.GetBaseException() -isnot [WindowThumbWall.DevelopmentLauncher.ProcessNotStartedException]) {
+            throw
+        }
+        # No child was started. Never recursively remove unexpected files.
+        try {
+            [IO.File]::Delete($statePath)
+            [IO.Directory]::Delete($profilePath)
+        } catch { Write-Warning "Could not remove the unused development profile at $profilePath." }
+        throw
+    }
 }
 finally {
     foreach ($name in $previousEnvironment.Keys) {
@@ -116,6 +142,8 @@ finally {
     StatePath = $statePath
     StateSeedPath = $resolvedSeedPath
     DisplayDevice = $display.DeviceName
+    ForegroundTargetInUse = $foregroundTargetInUse
+    Mode = if ($SingleMonitor) { 'SingleMonitor' } else { 'DedicatedDisplay' }
     WorkArea = [pscustomobject]@{ Left = $display.WorkLeft; Top = $display.WorkTop; Right = $display.WorkRight; Bottom = $display.WorkBottom }
     SystemDpi = $display.SystemDpi
     TargetDpi = if ($display.TargetDpi -gt 0) { $display.TargetDpi } else { $null }

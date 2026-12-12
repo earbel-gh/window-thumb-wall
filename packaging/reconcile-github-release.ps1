@@ -228,8 +228,9 @@ function Invoke-GitHubDraftReleaseReconcile {
     foreach ($expected in $bundle.Assets) {
         if ($remoteByName.ContainsKey($expected.Name)) { continue }
         $uploadUri = $uploadBase.AbsoluteUri + '?name=' + [uri]::EscapeDataString($expected.Name)
-        $upload = & $Api 'POST' $uploadUri $null $expected.Path $null 'application/octet-stream'
-        if ([int]$upload.StatusCode -notin 200, 201) { throw "GitHub asset upload failed for $($expected.Name); re-read the draft before any retry." }
+        $upload = & $Api 'POST' $uploadUri $null $expected.Path $null 'application/json'
+        $uploadStatus = if ($null -ne $upload -and $null -ne $upload.StatusCode) { [int]$upload.StatusCode } else { 0 }
+        if ($uploadStatus -notin 200, 201) { throw "GitHub asset upload failed for $($expected.Name) with HTTP $uploadStatus; re-read the draft before any retry." }
 
         $readback = & $Api 'GET' $releaseUri $null $null $null 'application/json'
         if ([int]$readback.StatusCode -ne 200 -or [long]$readback.Data.id -ne $releaseId) { throw 'Release identity changed after an asset upload.' }
