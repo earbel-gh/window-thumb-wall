@@ -67,7 +67,6 @@ if (![string]::IsNullOrWhiteSpace($StateSeedPath)) {
 }
 
 $profilePath = Join-Path ([IO.Path]::GetTempPath()) ('WindowThumbWall-development\' + [Guid]::NewGuid().ToString('N'))
-[IO.Directory]::CreateDirectory($profilePath) | Out-Null
 $statePath = Join-Path $profilePath 'state.json'
 if ($null -ne $resolvedSeedPath) {
     $state = Get-Content -LiteralPath $resolvedSeedPath -Raw | ConvertFrom-Json -AsHashtable
@@ -93,11 +92,6 @@ if ($geometry.Width -le 0 -or $geometry.Height -le 0) {
 $state['Geometry'] = $geometry
 $state['IsFullScreen'] = $false
 $stateJson = ConvertTo-Json -InputObject $state -Depth 100
-[IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
-
-# Re-read the exact GDI target and foreground ownership immediately before launch.
-$foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
-    $display, [bool]$SingleMonitor)
 $childEnvironment = @{
     WINDOWTHUMBWALL_STATE_PATH = $statePath
     WINDOWTHUMBWALL_DEVELOPMENT_NO_ACTIVATE = if ($SingleMonitor) { '0' } else { '1' }
@@ -106,9 +100,23 @@ $previousEnvironment = @{}
 foreach ($name in $childEnvironment.Keys) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
+[IO.Directory]::CreateDirectory($profilePath) | Out-Null
 try {
-    foreach ($name in $childEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
+    try {
+        [IO.File]::WriteAllText($statePath, $stateJson, [Text.UTF8Encoding]::new($false))
+        foreach ($name in $childEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $childEnvironment[$name], 'Process')
+        }
+        $foregroundTargetInUse = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::RequireTargetAvailable(
+            $display, [bool]$SingleMonitor)
+    }
+    catch {
+        # No child was started. Never recursively remove unexpected files.
+        try {
+            [IO.File]::Delete($statePath)
+            [IO.Directory]::Delete($profilePath)
+        } catch { Write-Warning "Could not remove the unused development profile at $profilePath." }
+        throw
     }
     $process = [WindowThumbWall.DevelopmentLauncher.NativeLauncher]::Launch($executablePath, [bool]$SingleMonitor)
 }

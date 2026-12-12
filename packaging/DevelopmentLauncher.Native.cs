@@ -182,6 +182,8 @@ namespace WindowThumbWall.DevelopmentLauncher
             if (foregroundMonitorHandle == 0)
                 throw new InvalidOperationException("The foreground monitor could not be verified.");
             bool foregroundOnTarget = foregroundMonitorHandle == expected.MonitorHandle;
+            if (allowForeground && !foregroundOnTarget)
+                throw new InvalidOperationException("The foreground monitor no longer matches the single active display.");
             if (foregroundOnTarget && !allowForeground)
                 throw new InvalidOperationException("The configured target display currently contains the foreground window.");
             return foregroundOnTarget;

@@ -35,15 +35,15 @@ public sealed class DevelopmentLauncherPolicyTests
             () => NativeLauncher.SelectSingleDisplayName([deviceName!]));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ValidateDisplayAccess_AllowsForegroundOnAnotherMonitor(bool allowForeground)
+    [Fact]
+    public void ValidateDisplayAccess_AnotherForegroundMonitorIsOnlyValidInDedicatedMode()
     {
         DisplaySnapshot expected = CreateSnapshot();
         DisplaySnapshot current = CreateSnapshot();
 
-        Assert.False(NativeLauncher.ValidateDisplayAccess(expected, current, 22, allowForeground));
+        Assert.False(NativeLauncher.ValidateDisplayAccess(expected, current, 22, false));
+        Assert.Throws<InvalidOperationException>(
+            () => NativeLauncher.ValidateDisplayAccess(expected, current, 22, true));
     }
 
     [Fact]
