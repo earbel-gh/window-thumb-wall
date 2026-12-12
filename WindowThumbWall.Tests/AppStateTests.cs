@@ -115,6 +115,32 @@ public sealed class AppStateTests : IDisposable
     }
 
     [Fact]
+    public void SaveWithStatus_RetriesIndependentCropChangesAfterFileUnlock()
+    {
+        Guid group = Guid.NewGuid();
+        var initial = new AppState { Slots = [Tile(), Tile()] };
+        Assert.Equal(AppStateSaveStatus.Saved, initial.SaveWithStatus());
+        byte[] original = File.ReadAllBytes(_statePath);
+
+        AppState state = AppState.LoadWithStatus().State;
+        state.Slots[0].SourceCrop = new() { X = 0.1, Width = 0.3, Height = 1 };
+        state.Slots[1].SourceCrop = new() { X = 0.6, Width = 0.3, Height = 1 };
+        using (File.Open(_statePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Equal(AppStateSaveStatus.Failed, state.SaveWithStatus());
+
+        Assert.Equal(original, File.ReadAllBytes(_statePath));
+        Assert.Equal(AppStateSaveStatus.Saved, state.SaveWithStatus());
+        AppState restored = AppState.LoadWithStatus().State;
+        Assert.Equal([0.1, 0.6], restored.Slots.Select(slot => slot.SourceCrop!.X));
+        Assert.All(restored.Slots, slot => Assert.Equal(group, slot.CropSourceGroup));
+
+        SlotState Tile() => new()
+        {
+            SlotId = Guid.NewGuid(), CropSourceGroup = group, ProcessName = "editor", Title = "notes"
+        };
+    }
+
+    [Fact]
     public void SaveAndLoad_PreservesIndependentCropsInASharedSourceGroup()
     {
         Guid group = Guid.NewGuid();
