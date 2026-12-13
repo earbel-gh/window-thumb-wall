@@ -2,6 +2,201 @@ namespace WindowThumbWall.Tests;
 
 public sealed class WindowRestoreMatcherTests
 {
+    private const string WpfSaved = "HwndWrapper[Example.exe;;11111111-1111-1111-1111-111111111111]";
+    private const string WpfCurrent = "HwndWrapper[Example.exe;;22222222-2222-2222-2222-222222222222]";
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Match_RecoversExactTitleWhenWindowIdIsTemporarilyUnavailable(bool sameProcess)
+    {
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        WindowInfo candidate = Window(sameProcess ? 11 : 22, "remote session",
+            Identity(sameProcess ? 11 : 22, sameProcess ? 42u : 84u, sameProcess ? 123 : 456, appUserModelId: ""));
+
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([saved], [candidate])).Value);
+        Assert.Equal("example.session", saved.Identity!.AppUserModelId);
+    }
+
+    [Fact]
+    public void Match_RequiresExactTitleWhenSavedIdIsUnavailableOnCandidate()
+    {
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        WindowInfo candidate = Window(22, "Remote sessions", Identity(22, 84, 456, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Match_RecoversGeneratedWpfClassWithUniqueExactTitle(bool sameProcess)
+    {
+        SlotState saved = Saved("Example task list", Identity(11, 42, 123, appUserModelId: "", windowClassName: WpfSaved));
+        WindowInfo candidate = Window(22, saved.Title, Identity(22, sameProcess ? 42u : 84u,
+            sameProcess ? 123 : 456, appUserModelId: "", windowClassName: WpfCurrent));
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([saved], [candidate])).Value);
+    }
+
+    [Theory]
+    [InlineData("HwndWrapper[Other.exe;;22222222-2222-2222-2222-222222222222]")]
+    [InlineData("HwndWrapper[Example.exe;other;22222222-2222-2222-2222-222222222222]")]
+    [InlineData("HwndWrapper[Example.exe;;not-a-guid]")]
+    [InlineData("OtherClass")]
+    public void Match_DoesNotRelaxUnrelatedOrMalformedClasses(string className)
+    {
+        SlotState saved = Saved("Example task list", Identity(11, 42, 123, windowClassName: WpfSaved));
+        WindowInfo candidate = Window(22, saved.Title, Identity(22, 84, 456, windowClassName: className));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_DoesNotUseFuzzyTitleWithChangedWpfClass()
+    {
+        SlotState saved = Saved("Example task list", Identity(11, 42, 123, windowClassName: WpfSaved));
+        WindowInfo candidate = Window(22, "Example task lists", Identity(22, 84, 456, windowClassName: WpfCurrent));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_RecoversUniqueWindowAfterTitleChanges()
+    {
+        SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo candidate = Window(22, "Chat | Project Beta | Example", Identity(22, 84, 456, appUserModelId: ""));
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([saved], [candidate])).Value);
+    }
+
+    [Fact]
+    public void Match_RetriesUniqueReplacementWithoutOverwritingRuleAnchor()
+    {
+        var rules = new WindowSlotRules();
+        SlotState intent = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        rules.SetRule(intent);
+        SlotState waiting = rules.GetMatchState(intent);
+        WindowInfo candidate = Window(22, waiting.Title, Identity(22, 42, 123, appUserModelId: ""));
+
+        Assert.Empty(WindowRestoreMatcher.Match([waiting], []));
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([waiting], [candidate])).Value);
+        Assert.Equal("example.session", Assert.Single(rules.All).Identity!.AppUserModelId);
+        Assert.Equal("Remote session", Assert.Single(rules.All).TitleAnchor);
+    }
+
+    [Fact]
+    public void Match_DoesNotUseTitleIndependentFallbackForMissingSavedId()
+    {
+        SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: "example.app"));
+        WindowInfo candidate = Window(22, "Chat | Project Beta | Example", Identity(22, 84, 456, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_RejectsConflictingIdEvenWhenTitleAndClassMatch()
+    {
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.first"));
+        WindowInfo candidate = Window(11, saved.Title, Identity(11, 42, 123, appUserModelId: "example.second"));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_RejectsConflictingLastBindingIdWhenAnchorIdIsUnavailable()
+    {
+        SlotState saved = Saved("Remote session", Identity(null, null, null, appUserModelId: ""),
+            lastBindingIdentity: Identity(11, 42, 123, appUserModelId: "example.first"));
+        WindowInfo candidate = Window(22, saved.Title, Identity(22, 42, 123, appUserModelId: "example.second"));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_RequiresExactTitleWhenOnlyLastBindingHasAnId()
+    {
+        SlotState saved = Saved("Remote session", Identity(null, null, null, appUserModelId: ""),
+            lastBindingIdentity: Identity(11, 42, 123, appUserModelId: "example.first"));
+        WindowInfo candidate = Window(22, "Remote sessions", Identity(22, 84, 456, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_ChangedTitleInSameProcessStillRequiresUserChoice()
+    {
+        SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo candidate = Window(22, "Chat | Project Beta | Example", Identity(22, 42, 123, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Match_WeakenedLiveHandleDoesNotBypassCandidateUniqueness(bool missingId)
+    {
+        string savedClass = missingId ? "ExampleClass" : WpfSaved;
+        string currentClass = missingId ? "ExampleClass" : WpfCurrent;
+        string savedId = missingId ? "example.app" : "";
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, appUserModelId: savedId, windowClassName: savedClass));
+        WindowInfo first = Window(11, saved.Title, Identity(11, 42, 123, appUserModelId: "", windowClassName: currentClass));
+        WindowInfo second = Window(22, saved.Title, Identity(22, 42, 123, appUserModelId: "", windowClassName: currentClass));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotTreatDifferentInstallPathsAsTheSameApp()
+    {
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, executablePath: @"C:\Apps\Example-v1\example.exe"));
+        WindowInfo candidate = Window(22, saved.Title, Identity(22, 84, 456, executablePath: @"C:\Apps\Example-v2\example.exe"));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+    }
+
+    [Fact]
+    public void Match_DoesNotUseTitleIndependentFallbackForClaimedWindow()
+    {
+        SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo candidate = Window(22, "Chat | Project Beta | Example", Identity(22, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate], choices, new HashSet<IntPtr> { candidate.Handle }));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotRecoverChangedTitleWhenMoreThanOneCandidateIsPlausible()
+    {
+        SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo first = Window(22, "Chat | Project Beta | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo second = Window(33, "Chat | Project Gamma | Example", Identity(33, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotUseWeakenedEvidenceWhenCandidatesCompeteOrAreClaimed()
+    {
+        SlotState saved = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        WindowInfo first = Window(22, saved.Title, Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo second = Window(33, saved.Title, Identity(33, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+        choices.Clear();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first], choices, new HashSet<IntPtr> { first.Handle }));
+        Assert.Contains(0, choices);
+        choices.Clear();
+        Assert.Empty(WindowRestoreMatcher.Match([saved, saved], [first], choices));
+        Assert.Equal([0, 1], choices.Order());
+    }
+
+    [Fact]
+    public void Match_RecoversSharedCropGroupWithoutMergingDistinctRules()
+    {
+        Guid group = Guid.NewGuid();
+        SlotState first = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        SlotState second = Saved("Remote session", Identity(11, 42, 123, appUserModelId: "example.session"));
+        first.CropSourceGroup = second.CropSourceGroup = group;
+        WindowInfo candidate = Window(22, first.Title, Identity(22, 84, 456, appUserModelId: ""));
+        var matches = WindowRestoreMatcher.Match([first, second], [candidate]);
+        Assert.Equal(2, matches.Count);
+        Assert.All(matches.Values, match => Assert.Same(candidate, match));
+    }
+
     [Fact]
     public void Match_RequiresExplicitSourceChoiceForMigratedAmbiguousCropGroup()
     {
@@ -94,7 +289,6 @@ public sealed class WindowRestoreMatcherTests
 
     [Theory]
     [InlineData("New Tab - Google Chrome")]
-    [InlineData("Team calendar - Google Chrome")]
     [InlineData("")]
     public void Match_DoesNotUseLoneSiblingWithWeakTitle(string title)
     {
@@ -122,14 +316,14 @@ public sealed class WindowRestoreMatcherTests
     }
 
     [Fact]
-    public void Match_DoesNotSubstituteSiblingFromOriginalProcessEvenWithSameTitle()
+    public void Match_UsesUniqueExactTitleForNewHandleInOriginalProcess()
     {
         SlotState saved = Saved("same title", Identity(11, 42, 123));
         WindowInfo sibling = Window(22, saved.Title, Identity(22, 42, 123));
 
         IReadOnlyDictionary<int, WindowInfo> matches = WindowRestoreMatcher.Match([saved], [sibling]);
 
-        Assert.Empty(matches);
+        Assert.Same(sibling, Assert.Single(matches).Value);
     }
 
     [Fact]
@@ -355,7 +549,7 @@ public sealed class WindowRestoreMatcherTests
     }
 
     [Fact]
-    public void Match_UsesLastBindingIdentityToRejectOriginalProcessSibling()
+    public void Match_UsesLastBindingIdentityWithUniqueExactTitle()
     {
         SlotState saved = Saved("same title", Identity(11, 7, 70), lastBindingIdentity: Identity(11, 42, 123));
         WindowInfo sibling = Window(22, "same title", Identity(22, 42, 123));
@@ -363,8 +557,8 @@ public sealed class WindowRestoreMatcherTests
 
         IReadOnlyDictionary<int, WindowInfo> matches = WindowRestoreMatcher.Match([saved], [sibling], needsChoice);
 
-        Assert.Empty(matches);
-        Assert.Equal(0, Assert.Single(needsChoice));
+        Assert.Same(sibling, Assert.Single(matches).Value);
+        Assert.Empty(needsChoice);
     }
 
     [Fact]

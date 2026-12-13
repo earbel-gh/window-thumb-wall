@@ -70,7 +70,11 @@ internal static class WindowRestoreMatcher
                 liveMatchHandles.Add(candidate.Handle);
             if (candidates.Length == 1)
             {
-                if (unavailableHandles?.Contains(candidates[0].Handle) == true)
+                MatchesAppEvidence(saved, candidates[0], out bool weakened);
+                bool competingWindow = weakened &&
+                    windows.Count(window => window.Handle != IntPtr.Zero &&
+                        MatchesAppEvidence(saved, window, out _)) != 1;
+                if (competingWindow || unavailableHandles?.Contains(candidates[0].Handle) == true)
                     needsChoice?.Add(slotIndex);
                 else
                     liveMatches.Add(slotIndex, candidates[0]);
@@ -123,22 +127,46 @@ internal static class WindowRestoreMatcher
         if (!IsMeaningfulTitle(savedTitle))
             return null;
 
-        var matches = windows
-            .Where(window => window.Handle != IntPtr.Zero && MatchesStrongEvidence(saved, window))
-            .Select(window => (Window: window, Title: NormalizeTitle(window.Title, window.ProcessName)))
+        var eligible = windows
+            .Where(window => window.Handle != IntPtr.Zero && MatchesAppEvidence(saved, window, out _))
+            .Select(window =>
+            {
+                MatchesAppEvidence(saved, window, out bool weakened);
+                return (Window: window, Title: NormalizeTitle(window.Title, window.ProcessName), WeakIdentity: weakened);
+            })
+            .ToArray();
+        var matches = eligible
             .Where(candidate => IsMeaningfulTitle(candidate.Title))
-            .Select(candidate => (candidate.Window, Score: TitleSimilarity(savedTitle, candidate.Title)))
+            .Select(candidate => (candidate.Window, candidate.Title, candidate.WeakIdentity,
+                Score: TitleSimilarity(savedTitle, candidate.Title)))
             .OrderByDescending(candidate => candidate.Score)
             .Take(2)
             .ToArray();
 
-        if (matches.Length == 0 || matches[0].Score < MinimumTitleSimilarity)
+        if (matches.Length == 0)
             return null;
 
+        if (matches[0].Score < MinimumTitleSimilarity)
+        {
+            // A title-independent match is intentionally restricted to an otherwise
+            // exact identity and a single candidate; this is still best-effort.
+            if (eligible.Length != 1 || eligible[0].WeakIdentity ||
+                !IsFuzzyTitle(savedTitle) || !IsFuzzyTitle(eligible[0].Title) ||
+                IsSameProcessInstance(lastBindingIdentity, eligible[0].Window.Identity!) ||
+                !Numbers.Matches(savedTitle).Select(match => match.Value)
+                    .SequenceEqual(Numbers.Matches(eligible[0].Title).Select(match => match.Value)))
+            {
+                ambiguous = eligible.Length > 1;
+                return null;
+            }
+            return eligible[0].Window;
+        }
+
         WindowInfo best = matches[0].Window;
-        // A different handle in the original process may just be a surviving sibling.
+        bool exactTitle = string.Equals(savedTitle, matches[0].Title, StringComparison.Ordinal);
+        bool sameProcess = best.Identity is { } candidate && IsSameProcessInstance(lastBindingIdentity, candidate);
         ambiguous = (matches.Length == 2 && matches[0].Score < matches[1].Score + MinimumTitleLead) ||
-            (best.Identity is { } candidate && IsSameProcessInstance(lastBindingIdentity, candidate));
+            ((matches[0].WeakIdentity || sameProcess) && (!exactTitle || eligible.Length != 1));
         return ambiguous ? null : best;
     }
 
@@ -243,7 +271,7 @@ internal static class WindowRestoreMatcher
         if (savedHandle == 0 || savedHandle != currentHandle ||
             savedHandle != window.Handle.ToInt64() ||
             !IsSameProcessInstance(savedIdentity, currentIdentity) ||
-            !MatchesStrongEvidence(saved, window) ||
+            !MatchesAppEvidence(saved, window, out _) ||
             !MatchesStoredStrongFields(savedIdentity, currentIdentity))
         {
             return false;
@@ -261,20 +289,61 @@ internal static class WindowRestoreMatcher
         saved.ProcessStartTimeUtcTicks is > 0 &&
         saved.ProcessStartTimeUtcTicks == current.ProcessStartTimeUtcTicks;
 
-    private static bool MatchesStrongEvidence(SlotState saved, WindowInfo window)
+    private static bool MatchesAppEvidence(SlotState saved, WindowInfo window, out bool weakened)
     {
+        weakened = false;
         if (!string.Equals(saved.ProcessName, window.ProcessName, StringComparison.OrdinalIgnoreCase) ||
             saved.Identity is not WindowIdentity savedIdentity ||
             !HasStrongEvidence(savedIdentity) ||
             window.Identity is not WindowIdentity windowIdentity ||
             !string.Equals(savedIdentity.ExecutablePath, windowIdentity.ExecutablePath, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(savedIdentity.WindowClassName, windowIdentity.WindowClassName, StringComparison.Ordinal))
+            !ClassesMatch(savedIdentity.WindowClassName, windowIdentity.WindowClassName))
         {
             return false;
         }
 
-        return string.IsNullOrWhiteSpace(savedIdentity.AppUserModelId) ||
-            string.Equals(savedIdentity.AppUserModelId, windowIdentity.AppUserModelId, StringComparison.Ordinal);
+        if (!string.IsNullOrWhiteSpace(savedIdentity.AppUserModelId) &&
+            !string.IsNullOrWhiteSpace(windowIdentity.AppUserModelId) &&
+            !string.Equals(savedIdentity.AppUserModelId, windowIdentity.AppUserModelId, StringComparison.Ordinal))
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(saved.LastBindingIdentity?.AppUserModelId) &&
+            !string.IsNullOrWhiteSpace(windowIdentity.AppUserModelId) &&
+            !string.Equals(saved.LastBindingIdentity.AppUserModelId, windowIdentity.AppUserModelId, StringComparison.Ordinal))
+            return false;
+
+        weakened = IsWeakenedIdentity(savedIdentity, windowIdentity) ||
+            (!string.IsNullOrWhiteSpace(saved.LastBindingIdentity?.AppUserModelId) &&
+             string.IsNullOrWhiteSpace(windowIdentity.AppUserModelId));
+        return true;
+    }
+
+    private static bool IsWeakenedIdentity(WindowIdentity saved, WindowIdentity current) =>
+        !string.Equals(saved.WindowClassName, current.WindowClassName, StringComparison.Ordinal) ||
+        (!string.IsNullOrWhiteSpace(saved.AppUserModelId) && string.IsNullOrWhiteSpace(current.AppUserModelId));
+
+    private static bool ClassesMatch(string saved, string current)
+    {
+        if (string.Equals(saved, current, StringComparison.Ordinal))
+            return true;
+
+        static string? WpfPrefix(string value)
+        {
+            if (string.IsNullOrEmpty(value) ||
+                !value.StartsWith("HwndWrapper[", StringComparison.Ordinal) || !value.EndsWith(']'))
+                return null;
+            int lastSeparator = value.LastIndexOf(';');
+            int firstSeparator = value.IndexOf(';');
+            if (firstSeparator <= "HwndWrapper[".Length ||
+                firstSeparator == lastSeparator ||
+                value.IndexOf(';', firstSeparator + 1) != lastSeparator ||
+                !Guid.TryParseExact(value.AsSpan(lastSeparator + 1, value.Length - lastSeparator - 2), "D", out _))
+                return null;
+            return value[..(lastSeparator + 1)];
+        }
+
+        string? savedPrefix = WpfPrefix(saved);
+        return savedPrefix != null && string.Equals(savedPrefix, WpfPrefix(current), StringComparison.Ordinal);
     }
 
     private static bool MatchesStoredStrongFields(WindowIdentity saved, WindowIdentity? current)
@@ -284,9 +353,9 @@ internal static class WindowRestoreMatcher
 
         return (string.IsNullOrWhiteSpace(saved.ExecutablePath) ||
                 string.Equals(saved.ExecutablePath, current.ExecutablePath, StringComparison.OrdinalIgnoreCase)) &&
-            (string.IsNullOrWhiteSpace(saved.WindowClassName) ||
-                string.Equals(saved.WindowClassName, current.WindowClassName, StringComparison.Ordinal)) &&
+            (string.IsNullOrWhiteSpace(saved.WindowClassName) || ClassesMatch(saved.WindowClassName, current.WindowClassName)) &&
             (string.IsNullOrWhiteSpace(saved.AppUserModelId) ||
+                string.IsNullOrWhiteSpace(current.AppUserModelId) ||
                 string.Equals(saved.AppUserModelId, current.AppUserModelId, StringComparison.Ordinal));
     }
 
