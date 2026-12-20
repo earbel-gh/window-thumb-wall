@@ -66,6 +66,158 @@ public sealed class WindowRestoreMatcherTests
     }
 
     [Fact]
+    public void Match_PrefersUniqueExactTitleWhenGeneratedClassChanges()
+    {
+        SlotState saved = Saved("Task app", Identity(11, 42, 123, appUserModelId: "", windowClassName: WpfSaved));
+        WindowInfo exact = Window(22, saved.Title, Identity(22, 84, 456, appUserModelId: "", windowClassName: WpfCurrent));
+        WindowInfo other = Window(33, "Different task", Identity(33, 84, 456, appUserModelId: "", windowClassName: WpfCurrent));
+        Assert.Same(exact, Assert.Single(WindowRestoreMatcher.Match([saved], [other, exact])).Value);
+    }
+
+    [Fact]
+    public void Match_PrefersExactTitleForNewWindowInSameProcess()
+    {
+        SlotState saved = Saved("Task app", Identity(11, 42, 123, appUserModelId: "", windowClassName: WpfSaved));
+        WindowInfo exact = Window(22, saved.Title, Identity(22, 42, 123, appUserModelId: "", windowClassName: WpfCurrent));
+        WindowInfo other = Window(33, "Different task", Identity(33, 42, 123, appUserModelId: "", windowClassName: WpfCurrent));
+        Assert.Same(exact, Assert.Single(WindowRestoreMatcher.Match([saved], [other, exact])).Value);
+    }
+
+    [Fact]
+    public void Match_DoesNotRelaxMissingIdWhenAnotherWindowIsEligible()
+    {
+        SlotState saved = Saved("Task app", Identity(11, 42, 123, appUserModelId: "example.id"));
+        WindowInfo exact = Window(22, saved.Title, Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo other = Window(33, "Different task", Identity(33, 84, 456, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [other, exact]));
+    }
+
+    [Fact]
+    public void Match_LeavesDuplicateExactTitlesWithGeneratedClassUnresolved()
+    {
+        SlotState saved = Saved("Task app", Identity(11, 42, 123, appUserModelId: "", windowClassName: WpfSaved));
+        WindowInfo first = Window(22, saved.Title, Identity(22, 84, 456, appUserModelId: "", windowClassName: WpfCurrent));
+        WindowInfo second = Window(33, saved.Title, Identity(33, 84, 456, appUserModelId: "", windowClassName: WpfCurrent));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_UsesUniqueSharedTitleStructureToDistinguishWindows()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo intended = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo other = Window(33, "Other activity | Example", Identity(33, 84, 456, appUserModelId: ""));
+        Assert.Same(intended, Assert.Single(WindowRestoreMatcher.Match([saved], [other, intended])).Value);
+    }
+
+    [Fact]
+    public void Match_DoesNotUseTitleStructureWhenMultipleCandidatesShareIt()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo first = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo second = Window(33, "Chat | Another detailed subject | Example", Identity(33, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotSelectUnrelatedSoleWindowForStructuredTitle()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo other = Window(33, "Other activity | Example", Identity(33, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [other], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotUseSharedStructureToIgnoreMeaningfulNumbers()
+    {
+        SlotState saved = Saved("Chat | Project 2026 | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo candidate = Window(22, "Chat | Project 2027 | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo other = Window(33, "Other activity | Example", Identity(33, 84, 456, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate, other]));
+    }
+
+    [Fact]
+    public void Match_DoesNotChooseStrongStructureOverCompetingWeakIdentity()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example",
+            Identity(11, 42, 123, appUserModelId: "example.id", windowClassName: WpfSaved));
+        WindowInfo first = Window(22, "Chat | Unrelated detailed project | Example",
+            Identity(22, 84, 456, appUserModelId: "example.id", windowClassName: WpfSaved));
+        WindowInfo second = Window(33, "Chat | Another detailed subject | Example",
+            Identity(33, 84, 456, appUserModelId: "", windowClassName: WpfCurrent));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotPromoteStructuralRunnerUpWhenBestIsClaimed()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo best = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo other = Window(33, "Other activity | Example", Identity(33, 84, 456, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [best, other], choices, new HashSet<IntPtr> { best.Handle }));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_UsesUniqueSharedTitleStructureForGroupedCrops()
+    {
+        Guid group = Guid.NewGuid();
+        SlotState first = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        SlotState second = Saved(first.Title, Identity(11, 42, 123, appUserModelId: ""));
+        first.CropSourceGroup = second.CropSourceGroup = group;
+        WindowInfo intended = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo other = Window(33, "Other activity | Example", Identity(33, 84, 456, appUserModelId: ""));
+        var matches = WindowRestoreMatcher.Match([first, second], [other, intended]);
+        Assert.Equal(2, matches.Count);
+        Assert.All(matches.Values, match => Assert.Same(intended, match));
+    }
+
+    [Fact]
+    public void Match_RecoversSingleWindowAfterPackageAndTitleChange()
+    {
+        const string oldFullName = "Contoso.Example_1.0.0.0_x64__123456789abcd";
+        const string newFullName = "Contoso.Example_2.0.0.0_x64__123456789abcd";
+        const string family = "Contoso.Example_123456789abcd";
+        SlotState saved = Saved("Inbox - Account - Example", Identity(11, 42, 123, appUserModelId: "",
+            windowClassName: "ExampleHost", executablePath: $@"C:\Program Files\WindowsApps\{oldFullName}\Example.exe"));
+        WindowIdentity current = Identity(22, 84, 456, appUserModelId: "", windowClassName: "ExampleHost",
+            executablePath: $@"C:\Program Files\WindowsApps\{newFullName}\Example.exe");
+        current.PackageFullName = newFullName;
+        current.PackageFamilyName = family;
+        WindowInfo candidate = Window(22, "Mail - Account - Example", current);
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([saved], [candidate])).Value);
+    }
+
+    [Fact]
+    public void Match_UsesTitleStructureAcrossPackageUpdate()
+    {
+        const string oldFullName = "Contoso.Example_1.0.0.0_x64__123456789abcd";
+        const string newFullName = "Contoso.Example_2.0.0.0_x64__123456789abcd";
+        const string family = "Contoso.Example_123456789abcd";
+        string oldPath = $@"C:\Program Files\WindowsApps\{oldFullName}\Example.exe";
+        string newPath = $@"C:\Program Files\WindowsApps\{newFullName}\Example.exe";
+        SlotState saved = Saved("Chat | Former discussion | Example",
+            Identity(11, 42, 123, appUserModelId: "", windowClassName: "ExampleHost", executablePath: oldPath));
+        WindowIdentity firstIdentity = Identity(22, 84, 456, appUserModelId: "", windowClassName: "ExampleHost", executablePath: newPath);
+        WindowIdentity secondIdentity = Identity(33, 84, 456, appUserModelId: "", windowClassName: "ExampleHost", executablePath: newPath);
+        firstIdentity.PackageFullName = secondIdentity.PackageFullName = newFullName;
+        firstIdentity.PackageFamilyName = secondIdentity.PackageFamilyName = family;
+        WindowInfo first = Window(22, "Chat | Unrelated detailed project | Example", firstIdentity);
+        WindowInfo second = Window(33, "Other activity | Example", secondIdentity);
+        Assert.Same(first, Assert.Single(WindowRestoreMatcher.Match([saved], [first, second])).Value);
+        Assert.Same(first, Assert.Single(WindowRestoreMatcher.Match([saved], [first])).Value);
+    }
+
+    [Fact]
     public void Match_RetriesUniqueReplacementWithoutOverwritingRuleAnchor()
     {
         var rules = new WindowSlotRules();

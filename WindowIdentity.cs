@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text.Json.Serialization;
 
 namespace WindowThumbWall;
 
@@ -12,10 +13,26 @@ internal sealed class WindowIdentity
     public string WindowClassName { get; set; } = string.Empty;
     public string AppUserModelId { get; set; } = string.Empty;
 
+    [JsonIgnore]
+    public string? PackageFullName { get; set; }
+
+    [JsonIgnore]
+    public string? PackageFamilyName { get; set; }
+
     internal static WindowIdentity Capture(IntPtr handle)
     {
         WindowIdentity identity = CaptureLive(handle);
-        identity.ExecutablePath = NativeMethods.GetProcessImagePath(handle);
+        (identity.ExecutablePath, identity.PackageFullName, identity.PackageFamilyName) =
+            NativeMethods.GetProcessImageAndPackageIdentity(identity.ProcessId);
+        if (!identity.IsSameLiveProcessAndClass(handle))
+        {
+            identity.ExecutablePath = string.Empty;
+            identity.PackageFullName = null;
+            identity.PackageFamilyName = null;
+            return identity;
+        }
+        if (identity.ProcessStartTimeUtcTicks == null)
+            (identity.PackageFullName, identity.PackageFamilyName) = (null, null);
         identity.AppUserModelId = NativeMethods.GetWindowAppUserModelId(handle);
         return identity;
     }

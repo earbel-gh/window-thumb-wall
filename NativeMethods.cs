@@ -106,9 +106,113 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetCurrentPackageFullName(ref int packageFullNameLength, StringBuilder? packageFullName);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackageFullName(IntPtr process, ref int length, StringBuilder? name);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetPackageFamilyName(IntPtr process, ref int length, StringBuilder? name);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int PackageFamilyNameFromFullName(string fullName, ref int length, StringBuilder? familyName);
+
     internal const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const int ERROR_SUCCESS = 0;
     private const int ERROR_INSUFFICIENT_BUFFER = 122;
+    private const int ERROR_ACCESS_DENIED = 5;
+    private const int ERROR_INVALID_HANDLE = 6;
+    private const int ERROR_INVALID_PARAMETER = 87;
+    private const int APPMODEL_ERROR_NO_PACKAGE = 15700;
+    private const int APPMODEL_ERROR_PACKAGE_IDENTITY_CORRUPT = 15702;
+
+    private delegate int PackageNameQuery(ref int length, StringBuilder? buffer);
+
+    internal static (string Path, string? FullName, string? FamilyName) GetProcessImageAndPackageIdentity(uint? processId)
+    {
+        if (processId is null or 0)
+            return (string.Empty, null, null);
+
+        IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId.Value);
+        if (process == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error is not (ERROR_ACCESS_DENIED or ERROR_INVALID_PARAMETER))
+                Trace.TraceWarning("OpenProcess for package identity failed with error {0}.", error);
+            return (string.Empty, null, null);
+        }
+
+        try
+        {
+            StringBuilder image = new(1024);
+            int imageLength = image.Capacity;
+            string path;
+            if (QueryFullProcessImageName(process, 0, image, ref imageLength))
+                path = image.ToString(0, imageLength);
+            else
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error is not (ERROR_ACCESS_DENIED or ERROR_INVALID_HANDLE or ERROR_INVALID_PARAMETER))
+                    Trace.TraceWarning("QueryFullProcessImageName failed with error {0}.", error);
+                path = string.Empty;
+            }
+            try
+            {
+                string? fullName = QueryPackageName((ref int length, StringBuilder? buffer) =>
+                    GetPackageFullName(process, ref length, buffer), "GetPackageFullName");
+                string? familyName = QueryPackageName((ref int length, StringBuilder? buffer) =>
+                    GetPackageFamilyName(process, ref length, buffer), "GetPackageFamilyName");
+                return (path, fullName, familyName);
+            }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+            {
+                Trace.TraceWarning("Package identity API unavailable: {0}.", ex.GetType().Name);
+                return (path, null, null);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
+    }
+
+    internal static string? GetPackageFamilyNameFromFullName(string fullName)
+    {
+        try
+        {
+            return QueryPackageName((ref int length, StringBuilder? buffer) =>
+                PackageFamilyNameFromFullName(fullName, ref length, buffer), "PackageFamilyNameFromFullName",
+                invalidNameIsExpected: true);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            Trace.TraceWarning("Package identity API unavailable: {0}.", ex.GetType().Name);
+            return null;
+        }
+    }
+
+    private static string? QueryPackageName(PackageNameQuery query, string operation, bool invalidNameIsExpected = false)
+    {
+        int length = 0;
+        int result = query(ref length, null);
+        if (result != ERROR_INSUFFICIENT_BUFFER || length <= 1 || length > 1024)
+        {
+            if (!IsExpectedPackageQueryError(result, invalidNameIsExpected))
+                Trace.TraceWarning("{0} size query failed with result {1}, length {2}.", operation, result, length);
+            return null;
+        }
+
+        StringBuilder buffer = new(length);
+        result = query(ref length, buffer);
+        if (result == ERROR_SUCCESS && buffer.Length > 0)
+            return buffer.ToString();
+
+        if (!IsExpectedPackageQueryError(result, invalidNameIsExpected))
+            Trace.TraceWarning("{0} failed with result {1}.", operation, result);
+        return null;
+    }
+
+    private static bool IsExpectedPackageQueryError(int result, bool invalidNameIsExpected) =>
+        result is APPMODEL_ERROR_NO_PACKAGE or ERROR_ACCESS_DENIED or ERROR_INVALID_HANDLE ||
+        (invalidNameIsExpected && result is (ERROR_INVALID_PARAMETER or APPMODEL_ERROR_PACKAGE_IDENTITY_CORRUPT));
 
     internal static string GetProcessName(IntPtr hWnd)
     {

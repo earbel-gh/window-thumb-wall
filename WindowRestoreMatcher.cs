@@ -128,17 +128,20 @@ internal static class WindowRestoreMatcher
             return null;
 
         var eligible = windows
-            .Where(window => window.Handle != IntPtr.Zero && MatchesAppEvidence(saved, window, out _))
+            .Where(window => window.Handle != IntPtr.Zero)
             .Select(window =>
             {
-                MatchesAppEvidence(saved, window, out bool weakened);
-                return (Window: window, Title: NormalizeTitle(window.Title, window.ProcessName), WeakIdentity: weakened);
+                bool compatible = MatchesAppEvidence(saved, window, out bool weakened);
+                return (Window: window, Title: NormalizeTitle(window.Title, window.ProcessName),
+                    WeakIdentity: weakened, Compatible: compatible);
             })
+            .Where(candidate => candidate.Compatible)
             .ToArray();
         var matches = eligible
             .Where(candidate => IsMeaningfulTitle(candidate.Title))
             .Select(candidate => (candidate.Window, candidate.Title, candidate.WeakIdentity,
-                Score: TitleSimilarity(savedTitle, candidate.Title)))
+                Score: HasTitleStructure(savedTitle) && !HasMatchingTitleStructure(savedTitle, candidate.Title)
+                    ? 0 : TitleSimilarity(savedTitle, candidate.Title)))
             .OrderByDescending(candidate => candidate.Score)
             .Take(2)
             .ToArray();
@@ -148,15 +151,22 @@ internal static class WindowRestoreMatcher
 
         if (matches[0].Score < MinimumTitleSimilarity)
         {
+            var structuralMatches = eligible.Where(candidate =>
+                HasMatchingTitleStructure(savedTitle, candidate.Title)).ToArray();
+            if (structuralMatches.Length == 1 && !structuralMatches[0].WeakIdentity &&
+                !IsSameProcessInstance(lastBindingIdentity, structuralMatches[0].Window.Identity!))
+                return structuralMatches[0].Window;
+
             // A title-independent match is intentionally restricted to an otherwise
             // exact identity and a single candidate; this is still best-effort.
             if (eligible.Length != 1 || eligible[0].WeakIdentity ||
+                HasTitleStructure(savedTitle) ||
                 !IsFuzzyTitle(savedTitle) || !IsFuzzyTitle(eligible[0].Title) ||
                 IsSameProcessInstance(lastBindingIdentity, eligible[0].Window.Identity!) ||
                 !Numbers.Matches(savedTitle).Select(match => match.Value)
                     .SequenceEqual(Numbers.Matches(eligible[0].Title).Select(match => match.Value)))
             {
-                ambiguous = eligible.Length > 1;
+                ambiguous = eligible.Length > 1 || HasTitleStructure(savedTitle);
                 return null;
             }
             return eligible[0].Window;
@@ -166,8 +176,28 @@ internal static class WindowRestoreMatcher
         bool exactTitle = string.Equals(savedTitle, matches[0].Title, StringComparison.Ordinal);
         bool sameProcess = best.Identity is { } candidate && IsSameProcessInstance(lastBindingIdentity, candidate);
         ambiguous = (matches.Length == 2 && matches[0].Score < matches[1].Score + MinimumTitleLead) ||
-            ((matches[0].WeakIdentity || sameProcess) && (!exactTitle || eligible.Length != 1));
+            (matches[0].WeakIdentity && !exactTitle) ||
+            (HasMissingId(saved, best.Identity!) && (!exactTitle || eligible.Length != 1)) ||
+            (sameProcess && !exactTitle);
         return ambiguous ? null : best;
+    }
+
+    private static bool HasMatchingTitleStructure(string saved, string current)
+    {
+        string[] savedParts = saved.Split('|', StringSplitOptions.TrimEntries);
+        string[] currentParts = current.Split('|', StringSplitOptions.TrimEntries);
+        return HasTitleStructure(saved) && HasTitleStructure(current) &&
+            string.Equals(savedParts[0], currentParts[0], StringComparison.Ordinal) &&
+            string.Equals(savedParts[^1], currentParts[^1], StringComparison.Ordinal) &&
+            Numbers.Matches(saved).Select(match => match.Value)
+                .SequenceEqual(Numbers.Matches(current).Select(match => match.Value));
+    }
+
+    private static bool HasTitleStructure(string title)
+    {
+        string[] parts = title.Split('|', StringSplitOptions.TrimEntries);
+        return parts.Length >= 3 && parts.All(part => part.Length > 0) &&
+            IsFuzzyTitle(parts[0]) && IsFuzzyTitle(parts[^1]);
     }
 
     private static string NormalizeTitle(string? title, string? processName)
@@ -296,7 +326,9 @@ internal static class WindowRestoreMatcher
             saved.Identity is not WindowIdentity savedIdentity ||
             !HasStrongEvidence(savedIdentity) ||
             window.Identity is not WindowIdentity windowIdentity ||
-            !string.Equals(savedIdentity.ExecutablePath, windowIdentity.ExecutablePath, StringComparison.OrdinalIgnoreCase) ||
+            (!string.Equals(savedIdentity.ExecutablePath, windowIdentity.ExecutablePath, StringComparison.OrdinalIgnoreCase) &&
+             !PackageExecutableIdentity.Matches(savedIdentity.ExecutablePath, windowIdentity.ExecutablePath,
+                 windowIdentity.PackageFullName, windowIdentity.PackageFamilyName)) ||
             !ClassesMatch(savedIdentity.WindowClassName, windowIdentity.WindowClassName))
         {
             return false;
@@ -312,11 +344,14 @@ internal static class WindowRestoreMatcher
             !string.Equals(saved.LastBindingIdentity.AppUserModelId, windowIdentity.AppUserModelId, StringComparison.Ordinal))
             return false;
 
-        weakened = IsWeakenedIdentity(savedIdentity, windowIdentity) ||
-            (!string.IsNullOrWhiteSpace(saved.LastBindingIdentity?.AppUserModelId) &&
-             string.IsNullOrWhiteSpace(windowIdentity.AppUserModelId));
+        weakened = IsWeakenedIdentity(savedIdentity, windowIdentity) || HasMissingId(saved, windowIdentity);
         return true;
     }
+
+    private static bool HasMissingId(SlotState saved, WindowIdentity current) =>
+        string.IsNullOrWhiteSpace(current.AppUserModelId) &&
+        (!string.IsNullOrWhiteSpace(saved.Identity?.AppUserModelId) ||
+         !string.IsNullOrWhiteSpace(saved.LastBindingIdentity?.AppUserModelId));
 
     private static bool IsWeakenedIdentity(WindowIdentity saved, WindowIdentity current) =>
         !string.Equals(saved.WindowClassName, current.WindowClassName, StringComparison.Ordinal) ||
