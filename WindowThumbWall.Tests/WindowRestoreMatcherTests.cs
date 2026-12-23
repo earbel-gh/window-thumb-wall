@@ -5,6 +5,58 @@ public sealed class WindowRestoreMatcherTests
     private const string WpfSaved = "HwndWrapper[Example.exe;;11111111-1111-1111-1111-111111111111]";
     private const string WpfCurrent = "HwndWrapper[Example.exe;;22222222-2222-2222-2222-222222222222]";
 
+    [Fact]
+    public void FindBetterMatch_RequiresUniqueUnclaimedExactTitle()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo provisional = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo exact = Window(33, saved.Title, Identity(33, 99, 789, appUserModelId: ""));
+        Assert.Same(exact, WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional, exact], new HashSet<IntPtr>()));
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional, exact], new HashSet<IntPtr> { exact.Handle }));
+        WindowInfo duplicate = Window(44, saved.Title, Identity(44, 99, 789, appUserModelId: ""));
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional, exact, duplicate], new HashSet<IntPtr>()));
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional], new HashSet<IntPtr>()));
+    }
+
+    [Fact]
+    public void FindBetterMatch_DoesNotReplaceCurrentWindowWhenItsTitleMatchesAgain()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo current = Window(22, saved.Title, Identity(22, 84, 456, appUserModelId: ""));
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, current.Handle, [current], new HashSet<IntPtr>()));
+    }
+
+    [Fact]
+    public void FindBetterMatch_RechecksAmbiguityBeforeConfirmingLateCandidate()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo provisional = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 84, 456, appUserModelId: ""));
+        WindowInfo exact = Window(33, saved.Title, Identity(33, 99, 789, appUserModelId: ""));
+        WindowInfo duplicate = Window(44, saved.Title, Identity(44, 99, 789, appUserModelId: ""));
+        var tracker = new ProvisionalBinding(saved, new ThumbnailBinding(provisional.Handle, 1));
+
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional], new HashSet<IntPtr>()));
+        Assert.Same(exact, WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional, exact], new HashSet<IntPtr>()));
+        Assert.False(tracker.Observe(new(new ThumbnailBinding(exact.Handle, 2))));
+        Assert.Null(WindowRestoreMatcher.FindBetterMatch(saved, provisional.Handle, [provisional, exact, duplicate], new HashSet<IntPtr>()));
+        tracker.Reset();
+        Assert.False(tracker.Observe(new(new ThumbnailBinding(exact.Handle, 2))));
+        Assert.True(tracker.Observe(new(new ThumbnailBinding(exact.Handle, 2))));
+        Assert.Equal("Chat | Former discussion | Example", tracker.Anchor.Title);
+    }
+
+    [Fact]
+    public void IsSavedLiveWindow_RequiresTheSameProcessInstanceAndStrongIdentity()
+    {
+        SlotState saved = Saved("Original title", Identity(11, 42, 123));
+        WindowInfo current = Window(11, "Changed title", Identity(11, 42, 123));
+        Assert.True(WindowRestoreMatcher.IsSavedLiveWindow(saved, current));
+        WindowInfo reused = Window(11, "Changed title", Identity(11, 84, 456));
+        Assert.False(WindowRestoreMatcher.IsSavedLiveWindow(saved, reused));
+        WindowInfo missingId = Window(11, "Changed title", Identity(11, 42, 123, appUserModelId: ""));
+        Assert.False(WindowRestoreMatcher.IsSavedLiveWindow(saved, missingId));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -267,11 +319,11 @@ public sealed class WindowRestoreMatcherTests
     }
 
     [Fact]
-    public void Match_ChangedTitleInSameProcessStillRequiresUserChoice()
+    public void Match_UsesUniqueTitleStructureInSameProcess()
     {
         SlotState saved = Saved("Chat | Project Alpha | Example", Identity(11, 42, 123, appUserModelId: ""));
         WindowInfo candidate = Window(22, "Chat | Project Beta | Example", Identity(22, 42, 123, appUserModelId: ""));
-        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
+        Assert.Same(candidate, Assert.Single(WindowRestoreMatcher.Match([saved], [candidate])).Value);
     }
 
     [Theory]
@@ -437,6 +489,25 @@ public sealed class WindowRestoreMatcherTests
         IReadOnlyDictionary<int, WindowInfo> matches = WindowRestoreMatcher.Match([saved], [sibling, candidate]);
 
         Assert.Same(candidate, Assert.Single(matches).Value);
+    }
+
+    [Fact]
+    public void Match_LeavesSameProcessStructuredTitleTiesUnresolved()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo first = Window(22, "Chat | Unrelated detailed project | Example", Identity(22, 42, 123, appUserModelId: ""));
+        WindowInfo second = Window(33, "Chat | Another detailed subject | Example", Identity(33, 42, 123, appUserModelId: ""));
+        var choices = new HashSet<int>();
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [first, second], choices));
+        Assert.Contains(0, choices);
+    }
+
+    [Fact]
+    public void Match_DoesNotTrustReusedStructuredHandleWithChangedTitle()
+    {
+        SlotState saved = Saved("Chat | Former discussion | Example", Identity(11, 42, 123, appUserModelId: ""));
+        WindowInfo candidate = Window(11, "Chat | Unrelated detailed project | Example", Identity(11, 42, 123, appUserModelId: ""));
+        Assert.Empty(WindowRestoreMatcher.Match([saved], [candidate]));
     }
 
     [Theory]

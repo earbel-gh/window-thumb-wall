@@ -13,6 +13,7 @@ namespace WindowThumbWall;
 public partial class MainWindow : Window
 {
     private const int AutoAddMaintenanceIntervalTicks = 4;
+    private const int ProvisionalRescanIntervalTicks = 32;
     private const string SlotDragFormat = "WindowThumbWall.SlotIndex";
     private const double DeadspaceWeight = 1.0;
     private const double DistortionWeight = 0.9;
@@ -31,6 +32,10 @@ public partial class MainWindow : Window
     private readonly List<Border> _cellHitLayers = [];
     private readonly List<ThumbHost> _cellHosts = [];
     private readonly List<ThumbnailSlot> _slots = [];
+    private readonly Dictionary<Guid, ProvisionalBinding> _provisionalBindings = [];
+    private HashSet<ThumbnailBinding> _knownVisibleWindows = [];
+    private bool _visibleWindowsAdded;
+    private int _provisionalRescanTicks;
 
     private Point _dragStartPoint;
     private Guid? _dragSourceSlotId;
@@ -56,6 +61,7 @@ public partial class MainWindow : Window
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(1000) };
     private readonly DispatcherTimer _stateSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    private readonly DispatcherTimer _betterMatchNoticeTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly DispatcherTimer _thumbnailSettleTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private readonly DispatcherTimer _thumbnailThrottleTimer = new();
     private readonly DispatcherTimer _thumbnailRefreshTimer = new() { Interval = ThumbnailRefreshDebounce };
@@ -135,6 +141,12 @@ public partial class MainWindow : Window
         _timer.Tick += Timer_Tick;
         InitializeNotificationFollowUpTimer();
         _stateSaveTimer.Tick += StateSaveTimer_Tick;
+        _betterMatchNoticeTimer.Tick += (_, _) =>
+        {
+            _betterMatchNoticeTimer.Stop();
+            if (RuleNotice.Text == LocalizedText.Get("rule.betterMatch"))
+                RuleNotice.Visibility = Visibility.Collapsed;
+        };
         _thumbnailSettleTimer.Tick += ThumbnailSettleTimer_Tick;
         _thumbnailThrottleTimer.Tick += ThumbnailThrottleTimer_Tick;
         _thumbnailRefreshTimer.Tick += ThumbnailRefreshTimer_Tick;
@@ -186,6 +198,7 @@ public partial class MainWindow : Window
         DisposeNotificationListener();
         _timer.Stop();
         _stateSaveTimer.Stop();
+        _betterMatchNoticeTimer.Stop();
         _thumbnailSettleTimer.Stop();
         _thumbnailThrottleTimer.Stop();
         _thumbnailRefreshTimer.Stop();
@@ -356,7 +369,7 @@ public partial class MainWindow : Window
         var attachedRules = state.Slots.Select(slot => slot.RuleId).OfType<Guid>().ToHashSet();
         var intents = state.Slots.Concat(_slotRules.All.Where(rule => !attachedRules.Contains(rule.RuleId))
             .Select(WindowSlotRules.CreatePlaceholder)).ToList();
-        var matchStates = intents.Select(_slotRules.GetMatchState).ToArray();
+        var matchStates = intents.Select(GetMatchAnchor).ToArray();
         var candidates = CaptureRestoreCandidates(matchStates);
         var needsChoice = new HashSet<int>();
         var matches = WindowRestoreMatcher.Match(matchStates, candidates, needsChoice);
@@ -377,6 +390,8 @@ public partial class MainWindow : Window
                 else
                     SetUnresolvedSlot(idx, intent, needsChoice.Contains(i) || intent.Identity == null);
             }
+            else
+                TrackProvisionalBinding(_slots[idx], matchStates[i], match);
         }
         RefreshSpecificWindowsList();
 
@@ -569,6 +584,7 @@ public partial class MainWindow : Window
         if (!ManualSlotPlanner.CanRemove(idx, _slots.Count)) return;
 
         IntPtr sourceHwnd = _slots[idx].SourceHwnd;
+        _provisionalBindings.Remove(_slots[idx].SlotId);
         Guid? sourceGroup = _slots[idx].Intent?.CropSourceGroup;
         Guid? removedRule = _slots[idx].Intent?.RuleId;
         if (_slots.Count(slot => slot.SourceHwnd == sourceHwnd) == 1)
@@ -675,6 +691,7 @@ public partial class MainWindow : Window
         {
             _autoAddMaintenanceTick = 0;
             RetrySpecificWindowRules();
+            ReconsiderProvisionalBindings();
             RefreshAutoAddAppDisplayNames();
             AutoAddWindowsForRegisteredApps();
         }
@@ -707,6 +724,20 @@ public partial class MainWindow : Window
         _taskbarWindowOrder.ObserveWindowsInZOrder(_windowCache.Select(window => window.Handle));
         foreach (WindowInfo window in _windowCache)
             window.ObservedLifetime = _taskbarWindowOrder.GetLifetime(window.Handle);
+        if (_provisionalBindings.Count > 0)
+        {
+            HashSet<string> processes = _provisionalBindings.Values
+                .Select(binding => binding.Anchor.ProcessName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            HashSet<ThumbnailBinding> visible = _windowCache
+                .Where(window => window.ObservedLifetime != null && processes.Contains(window.ProcessName))
+                .Select(window => new ThumbnailBinding(window.Handle, window.ObservedLifetime!.Value))
+                .ToHashSet();
+            if (visible.Except(_knownVisibleWindows).Any())
+                _visibleWindowsAdded = true;
+            _knownVisibleWindows = visible;
+        }
+        else
+            _knownVisibleWindows.Clear();
         ApplyFilter();
     }
 
@@ -790,6 +821,7 @@ public partial class MainWindow : Window
             intent.Title = info.Title;
             intent.Identity = info.Identity;
             _slotRules.ApplySourceChoice(intent, CropSourceIntents(), pin: true);
+            ForgetProvisionalChoice(existingSlot.SlotId, intent.CropSourceGroup, false);
             RequestStateSave();
         }
         else if (!AddWindowToMonitor(info, isPinned: true))
@@ -838,6 +870,7 @@ public partial class MainWindow : Window
         if (previous.CropSourceGroup != replacement.CropSourceGroup)
             DissolveSingletonCropGroup(previous.CropSourceGroup);
         _slotRules.ApplySourceChoice(replacement, CropSourceIntents());
+        ForgetProvisionalChoice(choice.SlotId, previous.CropSourceGroup, choice.ChangeOnlyThisTile);
 
         EndWindowChoice();
         if (existingIndex >= 0 && existingIndex != slotIndex && !matchingCropSibling)
@@ -888,6 +921,8 @@ public partial class MainWindow : Window
         {
             SlotState? intent = _slots.FirstOrDefault(slot => slot.Intent?.RuleId == rule.RuleId)?.Intent;
             replaced |= _slotRules.RemoveRule(rule.RuleId, intent);
+            if (intent != null)
+                ForgetProvisionalChoice(intent.SlotId, intent.CropSourceGroup, false);
         }
 
         if (replaced)
@@ -906,6 +941,219 @@ public partial class MainWindow : Window
             .Select(CaptureCurrentWindow)
             .OfType<WindowInfo>()
             .ToArray();
+    }
+
+    private void TrackProvisionalBinding(ThumbnailSlot slot, SlotState anchor, WindowInfo match)
+    {
+        _provisionalBindings.Remove(slot.SlotId);
+        if (slot.Intent is SlotState intent && !IsTransientAutomatic(intent) &&
+            slot.Binding is ThumbnailBinding binding &&
+            !WindowRestoreMatcher.IsExactTitleMatch(anchor, match) &&
+            !WindowRestoreMatcher.IsSavedLiveWindow(anchor, match))
+            _provisionalBindings.Add(slot.SlotId, new ProvisionalBinding(anchor, binding));
+    }
+
+    private SlotState GetMatchAnchor(SlotState intent)
+    {
+        SlotState saved = _slotRules.GetMatchState(intent);
+        return new SlotState
+        {
+            SlotId = saved.SlotId,
+            RuleId = saved.RuleId,
+            CropSourceGroup = saved.CropSourceGroup,
+            RequireSourceChoice = saved.RequireSourceChoice,
+            ProcessName = saved.ProcessName,
+            Title = saved.Title,
+            Identity = saved.Identity,
+            LastBindingIdentity = saved.LastBindingIdentity
+        };
+    }
+
+    private void ForgetProvisionalChoice(Guid slotId, Guid? group, bool onlyThisTile)
+    {
+        _provisionalBindings.Remove(slotId);
+        if (!onlyThisTile && group is Guid groupId)
+            foreach (ThumbnailSlot sibling in _slots.Where(slot => slot.Intent?.CropSourceGroup == groupId))
+                _provisionalBindings.Remove(sibling.SlotId);
+    }
+
+    private void ReconsiderProvisionalBindings()
+    {
+        if (_provisionalBindings.Count == 0)
+        {
+            _visibleWindowsAdded = false;
+            _provisionalRescanTicks = 0;
+            return;
+        }
+        if (_windowChoice != null || CropSelectionActive)
+        {
+            foreach (ProvisionalBinding provisional in _provisionalBindings.Values)
+                provisional.Reset();
+            return;
+        }
+
+        _provisionalRescanTicks += AutoAddMaintenanceIntervalTicks;
+        bool confirmingCandidate = _provisionalBindings.Values.Any(binding => binding.Pending != null);
+        if (!_visibleWindowsAdded && !confirmingCandidate && _provisionalRescanTicks < ProvisionalRescanIntervalTicks)
+            return;
+        _visibleWindowsAdded = false;
+        _provisionalRescanTicks = 0;
+
+        var groups = _slots.Where(slot => slot.IsOccupied && _provisionalBindings.ContainsKey(slot.SlotId))
+            .GroupBy(slot => slot.Intent?.CropSourceGroup ?? slot.SlotId)
+            .Select(group => group.First()).ToArray();
+        if (groups.Length == 0)
+        {
+            _provisionalBindings.Clear();
+            return;
+        }
+
+        var candidates = CaptureRestoreCandidates(groups.Select(slot => _provisionalBindings[slot.SlotId].Anchor));
+        var proposals = new List<(ThumbnailSlot Slot, ProvisionalBinding Provisional, WindowInfo Candidate)>();
+        foreach (ThumbnailSlot slot in groups)
+        {
+            ProvisionalBinding provisional = _provisionalBindings[slot.SlotId];
+            if (slot.Binding != provisional.Binding || !slot.IsSourceWindowValid(_taskbarWindowOrder) ||
+                slot.Intent is not SlotState intent || intent.RequireSourceChoice)
+            {
+                _provisionalBindings.Remove(slot.SlotId);
+                continue;
+            }
+
+            var members = _slots.Where(member => member == slot ||
+                (intent.CropSourceGroup != null && member.Intent?.CropSourceGroup == intent.CropSourceGroup)).ToArray();
+            if (members.Any(member => !member.IsOccupied || member.Binding != provisional.Binding))
+            {
+                provisional.Reset();
+                continue;
+            }
+
+            WindowInfo? current = candidates.FirstOrDefault(window =>
+                window.Handle == provisional.Binding.Handle &&
+                window.ObservedLifetime == provisional.Binding.Lifetime);
+            if (current != null && WindowRestoreMatcher.IsExactTitleMatch(provisional.Anchor, current))
+            {
+                foreach (ThumbnailSlot member in members)
+                    _provisionalBindings.Remove(member.SlotId);
+                continue;
+            }
+
+            HashSet<IntPtr> reserved = _slots.Where(other => other.IsOccupied && !members.Contains(other))
+                .Select(other => other.SourceHwnd).ToHashSet();
+            WindowInfo? better = WindowRestoreMatcher.FindBetterMatch(
+                provisional.Anchor, provisional.Binding.Handle, candidates, reserved);
+            if (better != null && _slots.Any(other => other != slot &&
+                    other.Intent is { } waiting &&
+                    (intent.CropSourceGroup == null || waiting.CropSourceGroup != intent.CropSourceGroup) &&
+                    WindowRestoreMatcher.IsExactCompatibleMatch(_slotRules.GetMatchState(waiting), better)))
+            {
+                provisional.Reset();
+                continue;
+            }
+            if (better?.ObservedLifetime is not long lifetime)
+            {
+                provisional.Reset();
+                continue;
+            }
+
+            var observation = new WindowObservation(
+                new ThumbnailBinding(better.Handle, lifetime),
+                better.Identity?.ProcessId, better.Identity?.ProcessStartTimeUtcTicks,
+                better.Identity?.WindowClassName, better.Identity?.ExecutablePath, better.Identity?.AppUserModelId);
+            if (!provisional.Observe(observation))
+                continue;
+            proposals.Add((slot, provisional, better));
+        }
+
+        foreach (var group in proposals.GroupBy(proposal => proposal.Candidate.Handle))
+        {
+            if (group.Count() != 1)
+            {
+                foreach (var competing in group)
+                    competing.Provisional.Reset();
+                continue;
+            }
+            var proposal = group.Single();
+            if (TryImproveProvisionalBinding(proposal.Slot, proposal.Provisional, proposal.Candidate))
+                _provisionalBindings.Remove(proposal.Slot.SlotId);
+            else
+                proposal.Provisional.Reset();
+        }
+    }
+
+    private bool TryImproveProvisionalBinding(ThumbnailSlot slot, ProvisionalBinding provisional, WindowInfo candidate)
+    {
+        if (candidate.ObservedLifetime is not long lifetime || candidate.Identity == null ||
+            slot.Intent is not SlotState intent || _windowChoice != null || CropSelectionActive)
+            return false;
+
+        ThumbnailSlot[] members = _slots.Where(member => member == slot ||
+            (intent.CropSourceGroup != null && member.Intent?.CropSourceGroup == intent.CropSourceGroup)).ToArray();
+        if (members.Any(member => !member.IsOccupied || member.Binding != provisional.Binding ||
+                member.Intent?.SlotId != member.SlotId || !member.IsSourceWindowValid(_taskbarWindowOrder)) ||
+            _slots.Any(other => !members.Contains(other) && other.SourceHwnd == candidate.Handle) ||
+            !IsCurrentWindow(candidate))
+            return false;
+
+        var prepared = new List<(ThumbnailSlot Slot, IntPtr Thumbnail)>();
+        try
+        {
+            foreach (ThumbnailSlot member in members)
+            {
+                IntPtr thumbnail = member.PrepareReplacement(candidate.Handle);
+                if (thumbnail == IntPtr.Zero)
+                    return false;
+                prepared.Add((member, thumbnail));
+            }
+            if (!IsCurrentWindow(candidate) || members.Any(member => member.Binding != provisional.Binding ||
+                    !member.IsSourceWindowValid(_taskbarWindowOrder)))
+                return false;
+
+            var binding = new ThumbnailBinding(candidate.Handle, lifetime);
+            for (int i = 0; i < prepared.Count; i++)
+            {
+                var item = prepared[i];
+                IntPtr thumbnail = item.Thumbnail;
+                try
+                {
+                    item.Slot.CommitReplacement(ref thumbnail, binding, candidate.Title,
+                        candidate.ProcessName, candidate.Identity, item.Slot.Intent!);
+                }
+                finally
+                {
+                    prepared[i] = (item.Slot, thumbnail);
+                }
+            }
+            prepared.Clear();
+            AppState.SynchronizeCropSource(intent, CropSourceIntents());
+            if (!_slots.Any(other => other.SourceHwnd == provisional.Binding.Handle))
+                ClearWindowAttentionState(provisional.Binding.Handle);
+            foreach (ThumbnailSlot member in members)
+            {
+                int index = _slots.IndexOf(member);
+                _cellLabels[index].Text = candidate.Title;
+                UpdateSlotAttentionVisual(index);
+                _provisionalBindings.Remove(member.SlotId);
+            }
+            RefreshSpecificWindowsList();
+            if (RuleNotice.Visibility != Visibility.Visible ||
+                RuleNotice.Text == LocalizedText.Get("rule.betterMatch"))
+            {
+                ShowRuleNotice("rule.betterMatch");
+                _betterMatchNoticeTimer.Stop();
+                _betterMatchNoticeTimer.Start();
+            }
+            RequestThumbnailRegistrationRefresh(candidate.Handle, bypassCooldown: true);
+            SyncActiveSourceWindow(forceRefresh: true);
+            QueueNotificationAttentionSync();
+            RequestStateSave();
+            return true;
+        }
+        finally
+        {
+            foreach (var item in prepared)
+                item.Slot.DiscardReplacement(item.Thumbnail);
+        }
     }
 
     private Dictionary<int, WindowInfo> PlanLegacyBindings(
@@ -956,7 +1204,7 @@ public partial class MainWindow : Window
             return;
 
         SlotState[] states = pending.Select(item => item.State).ToArray();
-        SlotState[] matchStates = states.Select(_slotRules.GetMatchState).ToArray();
+        SlotState[] matchStates = states.Select(GetMatchAnchor).ToArray();
         var candidates = CaptureRestoreCandidates(matchStates);
         var reserved = _slots.Where(slot => slot.IsOccupied).Select(slot => slot.SourceHwnd).ToHashSet();
         var needsChoice = new HashSet<int>();
@@ -987,9 +1235,11 @@ public partial class MainWindow : Window
     private bool TryResolveSlot(int index, WindowInfo info)
     {
         SlotState saved = _slots[index].UnresolvedState!;
+        SlotState anchor = GetMatchAnchor(saved);
         if (!AssignSlot(index, info, saved))
             return false;
 
+        TrackProvisionalBinding(_slots[index], anchor, info);
         _pinsNeedingChoice.Remove(_slots[index]);
         RefreshSpecificWindowsList();
         RequestStateSave();
@@ -1165,6 +1415,8 @@ public partial class MainWindow : Window
         SlotState? intent = _slots.FirstOrDefault(slot => slot.Intent?.RuleId == ruleId)?.Intent;
         if (!_slotRules.RemoveRule(ruleId, intent))
             return;
+        if (intent != null)
+            ForgetProvisionalChoice(intent.SlotId, intent.CropSourceGroup, false);
         RefreshSpecificWindowsList();
         SaveRuleChange();
     }
@@ -1177,6 +1429,8 @@ public partial class MainWindow : Window
         if (index < 0 || _slots[index].Intent == null)
             return;
 
+        foreach (ProvisionalBinding provisional in _provisionalBindings.Values)
+            provisional.Reset();
         CancelCropSelection();
         if (_isFullScreen)
             ToggleFullScreen();
@@ -1586,6 +1840,7 @@ public partial class MainWindow : Window
                 continue;
 
             IntPtr sourceHwnd = slot.SourceHwnd;
+            _provisionalBindings.Remove(slot.SlotId);
             ClearWindowAttentionState(sourceHwnd);
             if (slot.Intent is { } intent && !IsTransientAutomatic(intent))
             {

@@ -154,7 +154,7 @@ internal static class WindowRestoreMatcher
             var structuralMatches = eligible.Where(candidate =>
                 HasMatchingTitleStructure(savedTitle, candidate.Title)).ToArray();
             if (structuralMatches.Length == 1 && !structuralMatches[0].WeakIdentity &&
-                !IsSameProcessInstance(lastBindingIdentity, structuralMatches[0].Window.Identity!))
+                !IsReusedSavedHandle(lastBindingIdentity, structuralMatches[0].Window))
                 return structuralMatches[0].Window;
 
             // A title-independent match is intentionally restricted to an otherwise
@@ -175,10 +175,14 @@ internal static class WindowRestoreMatcher
         WindowInfo best = matches[0].Window;
         bool exactTitle = string.Equals(savedTitle, matches[0].Title, StringComparison.Ordinal);
         bool sameProcess = best.Identity is { } candidate && IsSameProcessInstance(lastBindingIdentity, candidate);
+        bool uniqueStructure = !matches[0].WeakIdentity &&
+            HasMatchingTitleStructure(savedTitle, matches[0].Title) &&
+            !IsReusedSavedHandle(lastBindingIdentity, best) &&
+            eligible.Count(candidate => HasMatchingTitleStructure(savedTitle, candidate.Title)) == 1;
         ambiguous = (matches.Length == 2 && matches[0].Score < matches[1].Score + MinimumTitleLead) ||
             (matches[0].WeakIdentity && !exactTitle) ||
             (HasMissingId(saved, best.Identity!) && (!exactTitle || eligible.Length != 1)) ||
-            (sameProcess && !exactTitle);
+            (sameProcess && !exactTitle && !uniqueStructure);
         return ambiguous ? null : best;
     }
 
@@ -225,6 +229,39 @@ internal static class WindowRestoreMatcher
         }
 
         return normalized;
+    }
+
+    internal static bool IsExactTitleMatch(SlotState saved, WindowInfo candidate)
+    {
+        string title = NormalizeTitle(saved.Title, saved.ProcessName);
+        return IsMeaningfulTitle(title) &&
+            string.Equals(title, NormalizeTitle(candidate.Title, candidate.ProcessName), StringComparison.Ordinal);
+    }
+
+    internal static bool IsSavedLiveWindow(SlotState saved, WindowInfo candidate)
+    {
+        WindowIdentity? previous = saved.LastBindingIdentity ?? saved.Identity;
+        return previous?.Handle is long handle && handle != 0 &&
+            handle == candidate.Handle.ToInt64() && candidate.Identity is { } current &&
+            IsSameProcessInstance(previous, current) &&
+            MatchesAppEvidence(saved, candidate, out bool weakened) && !weakened &&
+            MatchesStoredStrongFields(previous, current);
+    }
+
+    internal static bool IsExactCompatibleMatch(SlotState saved, WindowInfo candidate) =>
+        IsExactTitleMatch(saved, candidate) && MatchesAppEvidence(saved, candidate, out _);
+
+    internal static WindowInfo? FindBetterMatch(
+        SlotState saved, IntPtr currentHandle, IReadOnlyList<WindowInfo> windows,
+        IReadOnlySet<IntPtr> unavailableHandles)
+    {
+        IReadOnlyDictionary<int, WindowInfo> matches = Match([saved], windows, unavailableHandles: unavailableHandles);
+        if (!matches.TryGetValue(0, out WindowInfo? candidate) ||
+            candidate.Handle == currentHandle ||
+            !IsExactTitleMatch(saved, candidate))
+            return null;
+
+        return candidate;
     }
 
     private static bool IsMeaningfulTitle(string title) =>
@@ -318,6 +355,10 @@ internal static class WindowRestoreMatcher
         saved.ProcessId == current.ProcessId &&
         saved.ProcessStartTimeUtcTicks is > 0 &&
         saved.ProcessStartTimeUtcTicks == current.ProcessStartTimeUtcTicks;
+
+    private static bool IsReusedSavedHandle(WindowIdentity previous, WindowInfo candidate) =>
+        previous.Handle is long handle && handle != 0 && candidate.Handle.ToInt64() == handle &&
+        candidate.Identity is { } current && IsSameProcessInstance(previous, current);
 
     private static bool MatchesAppEvidence(SlotState saved, WindowInfo window, out bool weakened)
     {

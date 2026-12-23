@@ -330,6 +330,48 @@ public sealed class CropUiRouteTests
     }
 
     [Fact]
+    public void ProvisionalBinding_PreservesManualAnchorAndExplicitChoiceStopsReconsideration()
+    {
+        WithWindow(window =>
+        {
+            var (slot, _) = AddSyntheticSlot(window);
+            SlotState intent = slot.Intent!;
+            var original = new WindowIdentity
+            {
+                Handle = 10, ProcessId = 42, ProcessStartTimeUtcTicks = 123,
+                ExecutablePath = @"C:\fixture\app.exe", WindowClassName = "Fixture"
+            };
+            intent.Title = "Chat | Original topic | Example";
+            intent.Identity = original;
+            intent.LastBindingIdentity = original;
+            SlotState snapshot = (SlotState)Invoke(window, "GetMatchAnchor", intent)!;
+            var currentIdentity = new WindowIdentity
+            {
+                Handle = 1, ProcessId = 84, ProcessStartTimeUtcTicks = 456,
+                ExecutablePath = original.ExecutablePath, WindowClassName = original.WindowClassName
+            };
+            intent.LastBindingIdentity = currentIdentity;
+            WindowInfo current = new()
+            {
+                Handle = (IntPtr)1, ProcessName = intent.ProcessName,
+                Title = "Chat | Different topic | Example", Identity = currentIdentity
+            };
+
+            Invoke(window, "TrackProvisionalBinding", slot, snapshot, current);
+            var provisional = Field<Dictionary<Guid, ProvisionalBinding>>(window, "_provisionalBindings");
+            Assert.Same(original, Assert.Single(provisional).Value.Anchor.LastBindingIdentity);
+            Assert.Same(original, intent.Identity);
+
+            Invoke(window, "ForgetProvisionalChoice", slot.SlotId, intent.CropSourceGroup!.Value, false);
+            Assert.Empty(provisional);
+
+            SlotState alreadyBound = (SlotState)Invoke(window, "GetMatchAnchor", intent)!;
+            Invoke(window, "TrackProvisionalBinding", slot, alreadyBound, current);
+            Assert.Empty(provisional);
+        });
+    }
+
+    [Fact]
     public void ReboundCropSiblingWaitsForCacheAndRestoresOnlyToReplacementAfterRestart()
     {
         WithWindow(window =>

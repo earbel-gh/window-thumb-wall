@@ -3,6 +3,46 @@ namespace WindowThumbWall.Tests;
 public sealed class DwmThumbnailRegistrationTests
 {
     [Fact]
+    public void PreparingMultipleReplacementsCanRollBackWithoutChangingEitherThumbnail()
+    {
+        var released = new List<IntPtr>();
+        var first = new DwmThumbnailRegistration(source => source == (IntPtr)2 ? (IntPtr)102 : (IntPtr)101, released.Add);
+        var second = new DwmThumbnailRegistration(source => source == (IntPtr)2 ? IntPtr.Zero : (IntPtr)201, released.Add);
+        Assert.True(first.TryReplace((IntPtr)1));
+        Assert.True(second.TryReplace((IntPtr)1));
+
+        IntPtr prepared = first.Prepare((IntPtr)2);
+        Assert.Equal(IntPtr.Zero, second.Prepare((IntPtr)2));
+        first.DiscardPrepared(prepared);
+
+        Assert.Equal((IntPtr)101, first.Handle);
+        Assert.Equal((IntPtr)201, second.Handle);
+        Assert.Equal([(IntPtr)102], released);
+    }
+
+    [Fact]
+    public void PreparingBothReplacementsKeepsOldThumbnailsUntilCommit()
+    {
+        var released = new List<IntPtr>();
+        var first = new DwmThumbnailRegistration(source => source + 100, released.Add);
+        var second = new DwmThumbnailRegistration(source => source + 200, released.Add);
+        Assert.True(first.TryReplace((IntPtr)1));
+        Assert.True(second.TryReplace((IntPtr)1));
+        IntPtr preparedFirst = first.Prepare((IntPtr)2);
+        IntPtr preparedSecond = second.Prepare((IntPtr)2);
+
+        Assert.Equal((IntPtr)101, first.Handle);
+        Assert.Equal((IntPtr)201, second.Handle);
+        Assert.Empty(released);
+
+        first.CommitPrepared(preparedFirst);
+        second.CommitPrepared(preparedSecond);
+        Assert.Equal((IntPtr)102, first.Handle);
+        Assert.Equal((IntPtr)202, second.Handle);
+        Assert.Equal([(IntPtr)101, (IntPtr)201], released);
+    }
+
+    [Fact]
     public void FailedReplacementKeepsTheExistingRegistration()
     {
         var released = new List<IntPtr>();

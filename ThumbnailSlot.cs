@@ -51,6 +51,27 @@ internal sealed class ThumbnailSlot
         if (intent.SlotId != SlotId || !_thumbnail.TryReplace(binding.Handle))
             return false;
 
+        SetBinding(binding, title, processName, identity, intent, sourceCrop);
+        return true;
+    }
+
+    internal IntPtr PrepareReplacement(IntPtr source) => _thumbnail.Prepare(source);
+
+    internal void DiscardReplacement(IntPtr prepared) => _thumbnail.DiscardPrepared(prepared);
+
+    internal void CommitReplacement(ref IntPtr prepared, ThumbnailBinding binding, string title, string processName,
+        WindowIdentity identity, SlotState intent)
+    {
+        if (intent.SlotId != SlotId)
+            throw new ArgumentException("The saved intent belongs to a different slot.", nameof(intent));
+        _thumbnail.CommitPrepared(prepared);
+        prepared = IntPtr.Zero;
+        SetBinding(binding, title, processName, identity, intent, intent.SourceCrop);
+    }
+
+    private void SetBinding(ThumbnailBinding binding, string title, string processName, WindowIdentity identity,
+        SlotState intent, NormalizedRect? sourceCrop)
+    {
         ResetAppliedState();
         _cropUpdateFailed = false;
         Binding = binding;
@@ -63,7 +84,6 @@ internal sealed class ThumbnailSlot
         _cropPreviewRequested = false;
 
         UpdateThumbnail();
-        return true;
     }
 
     internal void SetUnresolved(SlotState state)
